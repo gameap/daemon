@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"archive/tar"
 	"bytes"
 	"io"
 	"os"
@@ -152,7 +153,7 @@ func detectFormat(f *os.File, name string) (pb.ArchiveFormat, error) {
 	}
 
 	if comp, ok := compressionFromMagic(head); ok {
-		return compressedFormat(f, comp), nil
+		return compressedFormat(f, name, comp), nil
 	}
 
 	if format := formatFromExtension(name); format != pb.ArchiveFormat_ARCHIVE_FORMAT_UNSPECIFIED {
@@ -168,7 +169,12 @@ func detectFormat(f *os.File, name string) (pb.ArchiveFormat, error) {
 // file by decompressing just the first tar block and looking for its marker.
 // A stream that cannot be decompressed is reported as single-file; opening it
 // for real will surface the actual error.
-func compressedFormat(f *os.File, comp compression) pb.ArchiveFormat {
+//
+// A tar in the format before POSIX (v7), which some tools still write, carries
+// no marker. One named as a tar is taken for one as long as the stream starts
+// with a header the tar reader accepts, which takes a valid checksum: the name
+// alone does not turn a compressed file into an archive.
+func compressedFormat(f *os.File, name string, comp compression) pb.ArchiveFormat {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return singleFormatFor(comp)
 	}
@@ -189,7 +195,26 @@ func compressedFormat(f *os.File, comp compression) pb.ArchiveFormat {
 		return tarFormatFor(comp)
 	}
 
+	if namesTar(name) && startsWithTarHeader(io.MultiReader(bytes.NewReader(head[:n]), stream)) {
+		return tarFormatFor(comp)
+	}
+
 	return singleFormatFor(comp)
+}
+
+// namesTar reports whether name ends the way a tar, compressed or not, is
+// conventionally named.
+func namesTar(name string) bool {
+	class, err := classify(formatFromExtension(name))
+
+	return err == nil && class == classTar
+}
+
+// startsWithTarHeader reports whether r starts with a tar header.
+func startsWithTarHeader(r io.Reader) bool {
+	_, err := tar.NewReader(r).Next()
+
+	return err == nil
 }
 
 func tarFormatFor(comp compression) pb.ArchiveFormat {

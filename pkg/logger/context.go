@@ -45,12 +45,12 @@ func Debug(ctx context.Context, args ...interface{}) {
 	Logger(ctx).Debug(args...)
 }
 
-//nolint
+//nolint:all
 func Debugf(ctx context.Context, format string, args ...interface{}) {
 	Logger(ctx).Debugf(format, args...)
 }
 
-//nolint
+//nolint:all
 func Trace(ctx context.Context, args ...interface{}) {
 	Logger(ctx).Debug(args...)
 }
@@ -67,7 +67,7 @@ func Infof(ctx context.Context, format string, args ...interface{}) {
 	Logger(ctx).Infof(format, args...)
 }
 
-//nolint
+//nolint:all
 func Print(ctx context.Context, args ...interface{}) {
 	Logger(ctx).Print(args...)
 }

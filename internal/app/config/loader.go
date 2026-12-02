@@ -39,6 +39,13 @@ func Load(path string) (*Config, error) {
 
 	cfg = updatePaths(path, cfg)
 
+	// Only the startup checks of WarnAboutUnsafeLayout use it, and a daemon
+	// that cannot tell its working directory loads its config all the same.
+	cfg.filePath = path
+	if abs, absErr := filepath.Abs(path); absErr == nil {
+		cfg.filePath = abs
+	}
+
 	err = cfg.Init()
 	if err != nil {
 		return nil, err

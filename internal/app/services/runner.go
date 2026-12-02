@@ -55,6 +55,12 @@ func (r *Runner) SetGRPCComponents(
 func (r *Runner) Init(_ context.Context, cfg *config.Config) error {
 	config.InitDefaultScripts(cfg)
 
+	config.WarnAboutUnsafeLayout(cfg)
+
+	if err := config.RelocateUnsafeToolsPath(cfg); err != nil {
+		log.WithError(err).Error("Failed to move the tools directory out of the reach of other users")
+	}
+
 	if err := config.UpdateEnvPath(cfg); err != nil {
 		log.WithError(err).Warn("Failed to update PATH with tools directories")
 	}

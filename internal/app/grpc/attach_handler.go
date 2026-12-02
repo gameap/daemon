@@ -28,8 +28,19 @@ type attachSession struct {
 	sessionID string
 	serverID  uint64
 	stdinPW   *io.PipeWriter
+	output    *attachOutputWriter
 	cancel    context.CancelFunc
 	lastInput atomic.Value // time.Time
+}
+
+// end ends the session for the daemon: on a detach, once it has been idle for
+// too long, and when the stream to the panel closes. The output is closed as
+// well, so that a process manager that goes on writing after the cancel fails
+// at its next write instead of sending the panel what nobody is attached to.
+func (s *attachSession) end() {
+	s.cancel()
+	_ = s.stdinPW.Close()
+	_ = s.output.Close()
 }
 
 type GRPCAttachHandler struct {
@@ -89,8 +100,7 @@ func (h *GRPCAttachHandler) checkIdleSessions() {
 
 	for _, s := range toCancel {
 		log.WithField("session_id", s.sessionID).Info("Closing idle attach session")
-		s.cancel()
-		s.stdinPW.Close()
+		s.end()
 	}
 }
 
@@ -147,6 +157,7 @@ func (h *GRPCAttachHandler) HandleAttachRequest(ctx context.Context, req *pb.Att
 		sessionID: sessionID,
 		serverID:  serverID,
 		stdinPW:   stdinPW,
+		output:    outputWriter,
 		cancel:    sessionCancel,
 	}
 	sess.lastInput.Store(time.Now())
@@ -173,6 +184,11 @@ func (h *GRPCAttachHandler) HandleAttachRequest(ctx context.Context, req *pb.Att
 		defer sessionCancel()
 
 		attachErr := h.processManager.Attach(sessionCtx, server, stdinPR, outputWriter)
+		if sessionCtx.Err() != nil && errors.Is(attachErr, io.ErrClosedPipe) {
+			// The session was ended while the process manager still wrote to
+			// its output, see attachSession.end.
+			attachErr = sessionCtx.Err()
+		}
 
 		h.mu.Lock()
 		delete(h.sessions, sessionID)
@@ -238,8 +254,7 @@ func (h *GRPCAttachHandler) HandleAttachDetach(_ context.Context, detach *pb.Att
 		"reason":     detach.GetReason(),
 	}).Info("Attach detach requested")
 
-	sess.cancel()
-	sess.stdinPW.Close()
+	sess.end()
 }
 
 func (h *GRPCAttachHandler) CloseAllSessions(reason string) {
@@ -251,8 +266,7 @@ func (h *GRPCAttachHandler) CloseAllSessions(reason string) {
 	h.mu.Unlock()
 
 	for _, s := range sessions {
-		s.cancel()
-		s.stdinPW.Close()
+		s.end()
 	}
 
 	log.WithField("reason", reason).WithField("count", len(sessions)).Info("Closed all attach sessions")

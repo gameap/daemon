@@ -25,6 +25,7 @@ import (
 	"github.com/gameap/daemon/internal/app/config"
 	"github.com/gameap/daemon/internal/app/contracts"
 	"github.com/gameap/daemon/internal/app/domain"
+	"github.com/gameap/daemon/internal/app/fsutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -49,6 +50,9 @@ type installStand struct {
 	secret   string
 	output   *bytes.Buffer
 	executor *testExecutor
+	// hardLinksProtected, where set, stands for the node telling whether it
+	// protects hard links, see osowner.HardLinksProtected.
+	hardLinksProtected func() bool
 }
 
 func givenInstallStand(t *testing.T) *installStand {
@@ -86,7 +90,12 @@ var installatorKinds = map[string]func(*config.Config, contracts.Executor, io.Re
 }
 
 func (s *installStand) install(kind string, rules ...*installationRule) error {
-	return installatorKinds[kind](s.cfg, s.executor, s.output).Install(context.Background(), s.server, rules)
+	in := installatorKinds[kind](s.cfg, s.executor, s.output)
+	if s.hardLinksProtected != nil {
+		in.hardLinksProtected = s.hardLinksProtected
+	}
+
+	return in.Install(context.Background(), s.server, rules)
 }
 
 // assertOutsideUntouched checks that the directory out of the work directory
@@ -155,6 +164,19 @@ func steamRule() *installationRule {
 	return &installationRule{SourceValue: "90", Action: installFromSteam}
 }
 
+// repositoryTempDir is a temporary directory for a local repository, named
+// without the links of the node: a repository is opened without following any,
+// and on macOS the temporary directories lie below /var, a link to
+// /private/var.
+func repositoryTempDir(t *testing.T) string {
+	t.Helper()
+
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+
+	return dir
+}
+
 func localRepositoryFixture(t *testing.T, name string) string {
 	t.Helper()
 
@@ -196,6 +218,7 @@ type archiveEntry struct {
 	body     string
 	mode     int64
 	linkname string
+	modified time.Time
 }
 
 // givenTarGz writes a tar.gz with the entries in the order given and returns
@@ -203,7 +226,7 @@ type archiveEntry struct {
 func givenTarGz(t *testing.T, name string, entries ...archiveEntry) string {
 	t.Helper()
 
-	path := filepath.Join(t.TempDir(), name)
+	path := filepath.Join(repositoryTempDir(t), name)
 
 	file, err := os.Create(path)
 	require.NoError(t, err)
@@ -212,7 +235,7 @@ func givenTarGz(t *testing.T, name string, entries ...archiveEntry) string {
 	tarWriter := tar.NewWriter(gzWriter)
 
 	for _, entry := range entries {
-		header := &tar.Header{Name: entry.name, Mode: entry.mode, Size: int64(len(entry.body))}
+		header := &tar.Header{Name: entry.name, Mode: entry.mode, Size: int64(len(entry.body)), ModTime: entry.modified}
 
 		switch {
 		case entry.linkname != "":
@@ -361,7 +384,8 @@ func TestInstallator_ArchiveSymlinkMeetsASymlink(t *testing.T) {
 
 // A symlink in place of a directory of the archive takes every file below it
 // along. One that leads out of the server directory is not followed and not
-// taken away either: the installation stops and says which link it is.
+// taken away either: what the archive has below it is left out, the rest is
+// installed, and the output says which link it is.
 func TestInstallator_ArchiveDirectoryMeetsASymlink(t *testing.T) {
 	t.Parallel()
 
@@ -370,17 +394,21 @@ func TestInstallator_ArchiveDirectoryMeetsASymlink(t *testing.T) {
 			archiveEntry{name: "cstrike/"},
 			archiveEntry{name: "cstrike/addons/"},
 			archiveEntry{name: "cstrike/addons/plugins.ini", body: "plugins"},
+			archiveEntry{name: "hlds_run", body: "#!/bin/sh", mode: 0o755},
 		),
 		"archive_names_only_the_file_inside": givenTarGz(t, "game.tar.gz",
 			archiveEntry{name: "cstrike/addons/plugins.ini", body: "plugins"},
+			archiveEntry{name: "hlds_run", body: "#!/bin/sh", mode: 0o755},
 		),
 	}
 
 	tests := []struct {
-		name      string
-		plant     func(t *testing.T, s *installStand)
-		wantError string
-		wantFile  string
+		name  string
+		plant func(t *testing.T, s *installStand)
+		// link is the symlink left as it is, and target what it leads to.
+		link     string
+		target   func(s *installStand) string
+		wantFile string
 	}{
 		{
 			name: "link_out_of_the_server_directory",
@@ -390,7 +418,8 @@ func TestInstallator_ArchiveDirectoryMeetsASymlink(t *testing.T) {
 				require.NoError(t, os.Mkdir(filepath.Join(s.serverDir, "cstrike"), 0o755))
 				require.NoError(t, os.Symlink(s.outside, filepath.Join(s.serverDir, "cstrike", "addons")))
 			},
-			wantError: `"cstrike/addons" is a symlink that is not followed inside the destination`,
+			link:   "cstrike/addons",
+			target: func(s *installStand) string { return s.outside },
 		},
 		{
 			name: "relative_link_out_of_the_server_directory",
@@ -400,7 +429,8 @@ func TestInstallator_ArchiveDirectoryMeetsASymlink(t *testing.T) {
 				require.NoError(t, os.Mkdir(filepath.Join(s.serverDir, "cstrike"), 0o755))
 				require.NoError(t, os.Symlink("../../../outside", filepath.Join(s.serverDir, "cstrike", "addons")))
 			},
-			wantError: `"cstrike/addons" is a symlink that is not followed inside the destination`,
+			link:   "cstrike/addons",
+			target: func(*installStand) string { return "../../../outside" },
 		},
 		{
 			name: "link_out_of_the_server_directory_on_the_way",
@@ -409,7 +439,8 @@ func TestInstallator_ArchiveDirectoryMeetsASymlink(t *testing.T) {
 
 				require.NoError(t, os.Symlink(s.outside, filepath.Join(s.serverDir, "cstrike")))
 			},
-			wantError: `"cstrike" is a symlink that is not followed inside the destination`,
+			link:   "cstrike",
+			target: func(s *installStand) string { return s.outside },
 		},
 		{
 			name: "link_to_the_directory_of_another_server",
@@ -421,7 +452,8 @@ func TestInstallator_ArchiveDirectoryMeetsASymlink(t *testing.T) {
 				require.NoError(t, os.Mkdir(filepath.Join(s.serverDir, "cstrike"), 0o755))
 				require.NoError(t, os.Symlink("../../neighbour", filepath.Join(s.serverDir, "cstrike", "addons")))
 			},
-			wantError: `"cstrike/addons" is a symlink that is not followed inside the destination`,
+			link:   "cstrike/addons",
+			target: func(*installStand) string { return "../../neighbour" },
 		},
 		{
 			name: "link_to_a_directory_of_the_server_itself",
@@ -449,20 +481,60 @@ func TestInstallator_ArchiveDirectoryMeetsASymlink(t *testing.T) {
 
 					stand.assertOutsideUntouched(t)
 					assert.NoFileExists(t, filepath.Join(stand.cfg.WorkPath, "neighbour", "plugins.ini"))
+					require.NoError(t, err, stand.output.String())
+					assertInstalledFile(t, filepath.Join(stand.serverDir, "hlds_run"), "#!/bin/sh", 0o755)
 
-					if tt.wantError != "" {
-						require.Error(t, err)
-						assert.Contains(t, err.Error(), tt.wantError)
-						assert.Contains(t, stand.output.String(), tt.wantError, "the tenant is told which link is in the way")
+					if tt.link == "" {
+						assertInstalledFile(t, filepath.Join(stand.serverDir, filepath.FromSlash(tt.wantFile)), "plugins", 0o644)
+						assert.NotContains(t, stand.output.String(), "Warning")
 
 						return
 					}
 
-					require.NoError(t, err)
-					assertInstalledFile(t, filepath.Join(stand.serverDir, filepath.FromSlash(tt.wantFile)), "plugins", 0o644)
+					assertInstalledSymlink(t, filepath.Join(stand.serverDir, filepath.FromSlash(tt.link)), tt.target(stand))
+					assert.Contains(
+						t,
+						stand.output.String(),
+						" below "+strconv.Quote(tt.link)+" were not unpacked: it is a symlink to "+
+							strconv.Quote(tt.target(stand))+" that is not followed inside the server directory",
+						"the tenant is told which link is in the way",
+					)
 				})
 			}
 		}
+	}
+}
+
+// An archive that has nothing outside of such links installs nothing, and the
+// installation fails. The sources after it are not tried: they meet the same
+// tree, and steamcmd would be run over it.
+func TestInstallator_ArchiveAllBelowALinkNotFollowed(t *testing.T) {
+	t.Parallel()
+
+	archive := givenTarGz(t, "game.tar.gz",
+		archiveEntry{name: "cstrike/"},
+		archiveEntry{name: "cstrike/addons/"},
+		archiveEntry{name: "cstrike/addons/plugins.ini", body: "plugins"},
+	)
+
+	for deliveryName, delivery := range deliveries {
+		t.Run(deliveryName, func(t *testing.T) {
+			t.Parallel()
+
+			stand := givenInstallStand(t)
+			stand.cfg.SteamCMDPath = filepath.Join(stand.cfg.WorkPath, "steamcmd")
+			require.NoError(t, os.Mkdir(stand.cfg.SteamCMDPath, 0o755))
+			require.NoError(t, os.Symlink(stand.outside, filepath.Join(stand.serverDir, "cstrike")))
+
+			err := stand.install("updater", delivery(t, archive), steamRule())
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "all of it lies below symlinks that are not followed")
+			assert.Contains(t, stand.output.String(), `3 entries of the archive below "cstrike" were not unpacked`)
+			assert.Contains(t, stand.output.String(), "The other installation sources are not tried")
+			assert.Empty(t, stand.executor.command, "steamcmd is not run over the tree")
+			stand.assertOutsideUntouched(t)
+		})
 	}
 }
 
@@ -539,24 +611,188 @@ func TestInstallator_ServerDirReplacedByASymlink(t *testing.T) {
 	}
 }
 
-// The other side of the same rule, written down so that it is not mistaken for
-// a protection: the work directory is the boundary, not the server directory.
-// A link that stays inside the work directory is followed, as the file manager
-// follows it, because whoever can replace the name of a server directory owns
-// the work directory already.
+// The other side of the same rule: the work directory is the boundary. A link
+// in place of the server directory that stays inside the work directory is
+// followed, as the file manager follows it: an operator may keep a game server
+// elsewhere in the work directory and link it in.
 func TestInstallator_ServerDirLinkedInsideTheWorkDir(t *testing.T) {
 	t.Parallel()
 
-	stand := givenInstallStand(t)
-	require.NoError(t, os.Mkdir(filepath.Join(stand.cfg.WorkPath, "moved"), 0o755))
-	require.NoError(t, os.Remove(stand.serverDir))
-	require.NoError(t, os.Symlink("moved", stand.serverDir))
+	for kind := range installatorKinds {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 
-	err := stand.install("installer", localArchiveRule(localRepositoryFixture(t, "game.tar.gz")))
+			stand := givenInstallStand(t)
+			moved := filepath.Join(stand.cfg.WorkPath, "moved")
+			require.NoError(t, os.Mkdir(moved, 0o755))
+			require.NoError(t, os.Remove(stand.serverDir))
+			require.NoError(t, os.Symlink("moved", stand.serverDir))
 
-	require.NoError(t, err)
-	stand.assertOutsideUntouched(t)
-	assertInstalledFile(t, filepath.Join(stand.cfg.WorkPath, "moved", "game_file_from_tar_gz"), "game_file_from_tar_gz\n", 0o644)
+			err := stand.install(kind, localArchiveRule(localRepositoryFixture(t, "game.tar.gz")))
+
+			require.NoError(t, err)
+			stand.assertOutsideUntouched(t)
+			assertInstalledFile(t, filepath.Join(moved, "game_file_from_tar_gz"), "game_file_from_tar_gz\n", 0o644)
+			assertInstalledSymlink(t, stand.serverDir, "moved")
+		})
+	}
+}
+
+type knownServerDirs []string
+
+func (d knownServerDirs) ServerDirs() []string {
+	return d
+}
+
+// What a link in place of the server directory leads to has to be a directory
+// the game server can be given as its own. Whoever can replace the name of a
+// server directory would lead the installation into a directory it unpacks
+// into and hands to the user of this server: that of another server, the
+// steamcmd or the tools directory, or one inside them.
+func TestInstallator_ServerDirLinkedToADirectoryItCannotHave(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		// link is the target of the link in place of the server directory,
+		// relative to the work directory.
+		link      string
+		wantError string
+	}{
+		{link: "steamcmd", wantError: "it is " + "%s/steamcmd or holds it, a directory of the node"},
+		{link: "tools", wantError: "it is " + "%s/tools or holds it, a directory of the node"},
+		{link: "another-server", wantError: `it is the directory of another game server, "another-server"`},
+		{link: "servers", wantError: `leads to where another game server, "servers/neighbour", lies`},
+		{link: ".", wantError: "it is the work directory"},
+		{link: "steamcmd/linux32", wantError: "a symlink stands in its place and leads into %s/steamcmd, a directory of the node"},
+		{link: "tools/bin", wantError: "a symlink stands in its place and leads into %s/tools, a directory of the node"},
+		{
+			link:      "another-server/cfg",
+			wantError: `a symlink stands in its place and leads into the directory of another game server, "another-server"`,
+		},
+		{
+			link: "servers/neighbour/cfg",
+			wantError: "a symlink stands in its place and leads into " +
+				`the directory of another game server, "servers/neighbour"`,
+		},
+	}
+
+	for _, tt := range tests {
+		for kind, newInstallator := range installatorKinds {
+			t.Run(tt.link+"/"+kind, func(t *testing.T) {
+				t.Parallel()
+
+				stand := givenInstallStand(t)
+				stand.cfg.SteamCMDPath = filepath.Join(stand.cfg.WorkPath, "steamcmd")
+				stand.cfg.ToolsPath = filepath.Join(stand.cfg.WorkPath, "tools")
+
+				for _, dir := range []string{
+					"steamcmd/linux32", "tools/bin", "another-server/cfg", "servers/neighbour/cfg",
+				} {
+					require.NoError(t, os.MkdirAll(filepath.Join(stand.cfg.WorkPath, dir), 0o755))
+				}
+
+				require.NoError(t, os.Remove(stand.serverDir))
+				require.NoError(t, os.Symlink(tt.link, stand.serverDir))
+
+				in := newInstallator(stand.cfg, stand.executor, stand.output)
+				in.confineOpts = []fsutil.ConfineOption{
+					fsutil.WithServerDirs(knownServerDirs{"test-server", "another-server", "servers/neighbour"}),
+				}
+
+				err := in.Install(
+					context.Background(), stand.server, []*installationRule{localArchiveRule(localRepositoryFixture(t, "game.tar.gz"))},
+				)
+
+				require.ErrorIs(t, err, fsutil.ErrNotOwnDir)
+				assert.Contains(t, err.Error(), `failed to open server directory "test-server": `)
+				assert.Contains(t, err.Error(), strings.ReplaceAll(tt.wantError, "%s", stand.cfg.WorkPath))
+				assert.NotContains(t, err.Error(), "symlinks that lead out of it are not followed")
+				assertInstalledSymlink(t, stand.serverDir, tt.link)
+				assert.NoFileExists(t, filepath.Join(stand.cfg.WorkPath, tt.link, "game_file_from_tar_gz"))
+				stand.assertOutsideUntouched(t)
+			})
+		}
+	}
+}
+
+// A link in place of the server directory that leads nowhere is named: the
+// directory cannot be created in its place.
+func TestInstallator_ServerDirIsALinkToNowhere(t *testing.T) {
+	t.Parallel()
+
+	for kind := range installatorKinds {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+
+			stand := givenInstallStand(t)
+			require.NoError(t, os.Remove(stand.serverDir))
+			require.NoError(t, os.Symlink("gone", stand.serverDir))
+
+			err := stand.install(kind, localArchiveRule(localRepositoryFixture(t, "game.tar.gz")))
+
+			require.ErrorIs(t, err, fsutil.ErrNotOwnDir)
+			assert.Contains(
+				t, err.Error(),
+				fmt.Sprintf("symlink %q -> %q stands in its place and leads nowhere", stand.serverDir, "gone"),
+			)
+			assert.NotContains(t, err.Error(), "symlinks that lead out of it are not followed")
+			assertInstalledSymlink(t, stand.serverDir, "gone")
+			assert.NoDirExists(t, filepath.Join(stand.cfg.WorkPath, "gone"))
+			stand.assertOutsideUntouched(t)
+		})
+	}
+}
+
+// The steamcmd and the tools directory are no directory of a game server, also
+// where a server is given one of them under a name of its own.
+func TestInstallator_ServerDirIsADirectoryOfTheNode(t *testing.T) {
+	t.Parallel()
+
+	for _, reserved := range []string{"steamcmd", "tools"} {
+		t.Run(reserved, func(t *testing.T) {
+			t.Parallel()
+
+			stand := givenInstallStand(t)
+			stand.cfg.SteamCMDPath = filepath.Join(stand.cfg.WorkPath, "steamcmd")
+			stand.cfg.ToolsPath = filepath.Join(stand.cfg.WorkPath, "tools")
+
+			for _, dir := range []string{stand.cfg.SteamCMDPath, stand.cfg.ToolsPath} {
+				require.NoError(t, os.Mkdir(dir, 0o755))
+			}
+
+			// A server directory reached through a link on the way, which
+			// the work directory may hold where it belongs to the user the
+			// game servers run as.
+			require.NoError(t, os.Symlink(".", filepath.Join(stand.cfg.WorkPath, "linked")))
+			stand.server = givenServerInDir(t, "linked/"+reserved)
+
+			err := stand.install("installer", localArchiveRule(localRepositoryFixture(t, "game.tar.gz")))
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "refused as the directory of a game server")
+			assert.Contains(t, err.Error(), "a directory of the node")
+			stand.assertOutsideUntouched(t)
+
+			entries, err := os.ReadDir(filepath.Join(stand.cfg.WorkPath, reserved))
+			require.NoError(t, err)
+			assert.Empty(t, entries, "nothing is installed into the directory of the node")
+		})
+	}
+}
+
+// givenServerInDir is the server of the stand with dir as its directory.
+func givenServerInDir(t *testing.T, dir string) *domain.Server {
+	t.Helper()
+
+	return domain.NewServer(
+		1, true, domain.ServerInstalled, false, "name",
+		"759b875e-d910-11eb-aff7-d796d7fcf7ef", "759b875e",
+		domain.Game{StartCode: "test"}, domain.GameMod{Name: "test"},
+		"1.3.3.7", 1337, 1338, 1339, "paS$w0rD",
+		dir, "gameap-user",
+		"./run.sh", "", "", "", false, time.Now(),
+		map[string]string{}, map[string]string{}, time.Now(), 0, 0,
+	)
 }
 
 func TestInstallator_ServerDirNamedOutOfTheWorkDir(t *testing.T) {
@@ -616,22 +852,72 @@ func TestInstallator_LocalDirectoryFileMeetsASymlink(t *testing.T) {
 	}
 }
 
+// A directory of a repository kept as a directory meets a symlink the way one
+// of an archive does: what lies below a link out of the server directory is
+// left out and reported, the rest is copied.
 func TestInstallator_LocalDirectoryMeetsASymlinkInPlaceOfADirectory(t *testing.T) {
 	t.Parallel()
 
-	repository := t.TempDir()
+	repository := repositoryTempDir(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(repository, "addons", "metamod"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(repository, "addons", "plugins.ini"), []byte("plugins"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(repository, "hlds_run"), []byte("#!/bin/sh"), 0o755))
+
+	links := map[string]func(s *installStand) string{
+		"absolute_link": func(s *installStand) string { return s.outside },
+		"relative_link": func(*installStand) string { return "../../outside" },
+		"link_to_nowhere": func(*installStand) string {
+			return "absent"
+		},
+	}
+
+	for linkName, link := range links {
+		for kind := range installatorKinds {
+			t.Run(linkName+"/"+kind, func(t *testing.T) {
+				t.Parallel()
+
+				stand := givenInstallStand(t)
+				require.NoError(t, os.Symlink(link(stand), filepath.Join(stand.serverDir, "addons")))
+
+				err := stand.install(kind, localDirectoryRule(repository))
+
+				stand.assertOutsideUntouched(t)
+				require.NoError(t, err, stand.output.String())
+				assertInstalledFile(t, filepath.Join(stand.serverDir, "hlds_run"), "#!/bin/sh", 0o755)
+				assertInstalledSymlink(t, filepath.Join(stand.serverDir, "addons"), link(stand))
+				assert.Contains(
+					t,
+					stand.output.String(),
+					`Warning: 3 entries of the local repository below "addons" were not copied: it is a symlink to `+
+						strconv.Quote(link(stand))+" that is not followed inside the server directory",
+				)
+				assert.NoFileExists(t, filepath.Join(stand.serverDir, "absent"))
+			})
+		}
+	}
+}
+
+// A symlink to a file in place of a directory of the repository fails the
+// copy, and the sources after it are not tried over the tree it left.
+func TestInstallator_LocalDirectoryMeetsALinkToAFile(t *testing.T) {
+	t.Parallel()
+
+	repository := repositoryTempDir(t)
 	require.NoError(t, os.Mkdir(filepath.Join(repository, "addons"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(repository, "addons", "plugins.ini"), []byte("plugins"), 0o644))
 
 	stand := givenInstallStand(t)
-	require.NoError(t, os.Symlink(stand.outside, filepath.Join(stand.serverDir, "addons")))
+	stand.cfg.SteamCMDPath = filepath.Join(stand.cfg.WorkPath, "steamcmd")
+	require.NoError(t, os.Mkdir(stand.cfg.SteamCMDPath, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(stand.serverDir, "file"), []byte("file"), 0o644))
+	require.NoError(t, os.Symlink("file", filepath.Join(stand.serverDir, "addons")))
 
-	err := stand.install("installer", localDirectoryRule(repository))
+	err := stand.install("updater", localDirectoryRule(repository), steamRule())
 
-	stand.assertOutsideUntouched(t)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to copy files")
-	assert.Contains(t, err.Error(), "path escapes from parent")
+	assert.Empty(t, stand.executor.command, "steamcmd is not run over the tree")
+	assertInstalledFile(t, filepath.Join(stand.serverDir, "file"), "file", 0o644)
 }
 
 // A repository file that is no archive is stored as it is, under its own name:
@@ -703,7 +989,8 @@ func TestInstallator_PlainFile(t *testing.T) {
 				old := filepath.Join(s.serverDir, "server.jar")
 				require.NoError(t, os.WriteFile(old, []byte("the jar of the previous version"), 0o600))
 			},
-			wantPerm: 0o644,
+			// The downloaded file keeps the mode of the one it replaces.
+			wantPerm: 0o600,
 		},
 	}
 
@@ -712,7 +999,7 @@ func TestInstallator_PlainFile(t *testing.T) {
 			t.Run(tt.name+"/"+kind, func(t *testing.T) {
 				t.Parallel()
 
-				repository := t.TempDir()
+				repository := repositoryTempDir(t)
 				source := filepath.Join(repository, "server.jar")
 				require.NoError(t, os.WriteFile(source, []byte("PK jar content"), 0o600))
 				require.NoError(t, os.Chmod(source, tt.mode))
@@ -753,7 +1040,7 @@ func entryNames(t *testing.T, dir string) []string {
 func TestInstallator_PlainFileMeetsADirectory(t *testing.T) {
 	t.Parallel()
 
-	source := filepath.Join(t.TempDir(), "server.jar")
+	source := filepath.Join(repositoryTempDir(t), "server.jar")
 	require.NoError(t, os.WriteFile(source, []byte("PK jar content"), 0o644))
 
 	for deliveryName, delivery := range deliveries {
@@ -859,7 +1146,7 @@ func TestStoreFile_FailedWriteKeepsWhatStoodUnderTheName(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = root.Close() })
 
-			err = storeFile(root, "server.jar", &brokenSource{}, 0o644)
+			err = storeFile(root, "server.jar", &brokenSource{}, 0o644, nil)
 
 			require.ErrorIs(t, err, errSourceGaveOut)
 			assert.Contains(t, err.Error(), "failed to write the file")
@@ -906,7 +1193,7 @@ func TestInstallator_ArchiveFormats(t *testing.T) {
 func TestInstallator_EmptyArchive(t *testing.T) {
 	t.Parallel()
 
-	archive := filepath.Join(t.TempDir(), "game.zip")
+	archive := filepath.Join(repositoryTempDir(t), "game.zip")
 
 	file, err := os.Create(archive)
 	require.NoError(t, err)
@@ -931,7 +1218,7 @@ func TestInstallator_EmptyArchive(t *testing.T) {
 func TestInstallator_BrokenArchive(t *testing.T) {
 	t.Parallel()
 
-	archive := filepath.Join(t.TempDir(), "game.zip")
+	archive := filepath.Join(repositoryTempDir(t), "game.zip")
 	require.NoError(t, os.WriteFile(archive, []byte("<html>the page a mirror serves instead</html>"), 0o644))
 
 	for deliveryName, delivery := range deliveries {
@@ -1372,7 +1659,8 @@ func ownershipOf(t *testing.T, path string) fileOwnership {
 }
 
 // requireRootAndTenant returns the ids of the game server user, or skips the
-// test where it cannot run.
+// test where it does not run as root. A test host that runs it as root has to
+// have the user.
 func requireRootAndTenant(t *testing.T, s *installStand) (uid, gid int) {
 	t.Helper()
 
@@ -1382,7 +1670,8 @@ func requireRootAndTenant(t *testing.T, s *installStand) (uid, gid int) {
 
 	tenant, err := user.Lookup(s.server.User())
 	if err != nil {
-		t.Skipf("the game server user %q is not there: %v", s.server.User(), err)
+		t.Fatalf("the test host has no user %q to run the game server as, which the tests that run as root need: %v",
+			s.server.User(), err)
 	}
 
 	uid, err = strconv.Atoi(tenant.Uid)
@@ -1567,11 +1856,26 @@ func TestInstallatorAsRoot_SteamCMDDirReplacedByASymlink(t *testing.T) {
 	}
 }
 
+// resolveLinks names the work directory of the stand without the links of the
+// node, as the operator of a node that shares the steamcmd directory has to
+// configure it: on macOS the temporary directories lie below /var, a link to
+// /private/var.
+func (s *installStand) resolveLinks(t *testing.T) {
+	t.Helper()
+
+	workPath, err := filepath.EvalSymlinks(s.cfg.WorkPath)
+	require.NoError(t, err)
+
+	s.cfg.WorkPath = workPath
+	s.serverDir = filepath.Join(workPath, "test-server")
+}
+
 func TestInstallatorAsRoot_SteamCMDDirIsSharedWithTheGameServerGroup(t *testing.T) {
 	t.Parallel()
 
 	stand := givenInstallStand(t)
 	uid, gid := requireRootAndTenant(t, stand)
+	stand.resolveLinks(t)
 
 	stand.cfg.SteamCMDPath = filepath.Join(stand.cfg.WorkPath, "steamcmd")
 	require.NoError(t, os.MkdirAll(filepath.Join(stand.cfg.SteamCMDPath, "linux32"), 0o755))
@@ -1602,6 +1906,52 @@ func TestInstallatorAsRoot_SteamCMDDirIsSharedWithTheGameServerGroup(t *testing.
 	assert.Equal(t, uid, server.uid, "steamcmd installs as the game server user into a directory of its own")
 	assert.Equal(t, strconv.Itoa(uid), stand.executor.options.UID)
 	assert.Equal(t, strconv.Itoa(gid), stand.executor.options.GID)
+}
+
+// Every game server user can write to the steamcmd directory a root daemon
+// shares with their group, and can nest a tree there deeper than the share
+// goes. That tree is left as it is, with what lies in it, and named in the
+// output; the rest of the directory is shared, and the installation goes on:
+// a tenant does not stop the installations from Steam of the node.
+func TestInstallatorAsRoot_ATreeNestedTooDeepInTheSteamCMDDirIsLeftAsItIs(t *testing.T) {
+	t.Parallel()
+
+	const walkDepth = 1024
+
+	stand := givenInstallStand(t)
+	_, gid := requireRootAndTenant(t, stand)
+	stand.resolveLinks(t)
+
+	stand.cfg.SteamCMDPath = filepath.Join(stand.cfg.WorkPath, "steamcmd")
+	require.NoError(t, os.MkdirAll(filepath.Join(stand.cfg.SteamCMDPath, "linux32"), 0o755))
+
+	// deep is one level down, and the last of the chain below it walkDepth.
+	chain := filepath.Join(stand.cfg.SteamCMDPath, "deep", strings.Repeat("d/", walkDepth-2)+"d")
+	require.NoError(t, os.MkdirAll(filepath.Join(chain, "below"), 0o755))
+
+	err := stand.install("installer", steamRule())
+
+	require.NoError(t, err)
+	assert.Contains(t, stand.output.String(), fmt.Sprintf(
+		`Warning: "deep/%s.../d (%d levels down)" in the steamcmd directory %s was not shared with the game server `+
+			`group: the tree is nested too deep: no directory %d levels down is listed`,
+		strings.Repeat("d/", 61), walkDepth, stand.cfg.SteamCMDPath, walkDepth,
+	))
+	assert.Contains(t, stand.executor.command, "+app_update 90", "steamcmd is started")
+
+	steamCMD := stand.cfg.SteamCMDPath
+	shared := []string{steamCMD, filepath.Join(steamCMD, "linux32"), filepath.Join(steamCMD, "deep", "d"), filepath.Dir(chain)}
+
+	for _, dir := range shared {
+		got := ownershipOf(t, dir)
+		assert.Equal(t, gid, got.gid, "%s is shared", dir)
+		assert.Equal(t, os.ModeDir|os.ModeSetgid|0o775, got.mode, "%s is shared", dir)
+	}
+
+	for _, dir := range []string{chain, filepath.Join(chain, "below")} {
+		assert.Equal(t, fileOwnership{mode: os.ModeDir | 0o755}, ownershipOf(t, dir),
+			"what the share did not reach is left as it is")
+	}
 }
 
 // The steamcmd tree is shared with the group of the game servers, and a
@@ -1648,4 +1998,157 @@ func TestInstallatorAsRoot_SteamCMDDirHoldingTheWorkDirIsNotShared(t *testing.T)
 			assert.Equal(t, uid, ownershipOf(t, stand.serverDir).uid)
 		})
 	}
+}
+
+// givenNeighbour lays out the directory of another game server at dir, as a
+// server with a user of its own keeps it: nobody else reads its config.
+func givenNeighbour(t *testing.T, dir string) string {
+	t.Helper()
+
+	require.NoError(t, os.MkdirAll(filepath.Dir(dir), 0o755))
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "server.cfg"), []byte("rcon_password secret"), 0o600))
+
+	return dir
+}
+
+// The steamcmd tree is shared with the group of the game servers whatever
+// stands under the name of the directory. Where a user other than root can put
+// another directory there, a tenant picks what the group is given: the
+// directory of another game server, or the one all of them lie in.
+func TestInstallatorAsRoot_ReplaceableSteamCMDDirIsNotShared(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		// prepare lays out the steamcmd directory, and returns its configured
+		// path and the entries whose group and mode are to be kept.
+		prepare    func(t *testing.T, s *installStand, uid, gid int) (steamCMD string, kept []string)
+		wantReason func(s *installStand, uid int) string
+	}{
+		{
+			name: "link_to_another_server",
+			prepare: func(t *testing.T, s *installStand, uid, gid int) (string, []string) {
+				t.Helper()
+
+				require.NoError(t, os.Chown(s.cfg.WorkPath, uid, gid))
+				neighbour := givenNeighbour(t, filepath.Join(s.cfg.WorkPath, "another-server"))
+				require.NoError(t, os.Symlink("another-server", filepath.Join(s.cfg.WorkPath, "steamcmd")))
+
+				return filepath.Join(s.cfg.WorkPath, "steamcmd"), []string{neighbour, filepath.Join(neighbour, "server.cfg")}
+			},
+			wantReason: tenantWorkDir,
+		},
+		{
+			name: "link_to_the_directory_of_the_servers",
+			prepare: func(t *testing.T, s *installStand, uid, gid int) (string, []string) {
+				t.Helper()
+
+				require.NoError(t, os.Chown(s.cfg.WorkPath, uid, gid))
+				neighbour := givenNeighbour(t, filepath.Join(s.cfg.WorkPath, "servers", "another-server"))
+				require.NoError(t, os.Symlink("servers", filepath.Join(s.cfg.WorkPath, "steamcmd")))
+
+				return filepath.Join(s.cfg.WorkPath, "steamcmd"), []string{neighbour, filepath.Join(neighbour, "server.cfg")}
+			},
+			wantReason: tenantWorkDir,
+		},
+		{
+			name: "another_server_renamed_into_its_place",
+			prepare: func(t *testing.T, s *installStand, uid, gid int) (string, []string) {
+				t.Helper()
+
+				require.NoError(t, os.Chown(s.cfg.WorkPath, uid, gid))
+				neighbour := givenNeighbour(t, filepath.Join(s.cfg.WorkPath, "another-server"))
+				steamCMD := filepath.Join(s.cfg.WorkPath, "steamcmd")
+				require.NoError(t, os.Rename(neighbour, steamCMD))
+
+				return steamCMD, []string{steamCMD, filepath.Join(steamCMD, "server.cfg")}
+			},
+			wantReason: tenantWorkDir,
+		},
+		{
+			name: "directory_in_a_work_directory_of_the_tenant",
+			prepare: func(t *testing.T, s *installStand, uid, gid int) (string, []string) {
+				t.Helper()
+
+				require.NoError(t, os.Chown(s.cfg.WorkPath, uid, gid))
+				steamCMD := givenNeighbour(t, filepath.Join(s.cfg.WorkPath, "steamcmd"))
+
+				return steamCMD, []string{steamCMD, filepath.Join(steamCMD, "server.cfg")}
+			},
+			wantReason: tenantWorkDir,
+		},
+		{
+			name: "link_out_of_the_work_directory_in_a_directory_of_the_tenant",
+			prepare: func(t *testing.T, s *installStand, uid, gid int) (string, []string) {
+				t.Helper()
+
+				home := filepath.Join(filepath.Dir(s.cfg.WorkPath), "home")
+				require.NoError(t, os.Mkdir(home, 0o755))
+				require.NoError(t, os.Chown(home, uid, gid))
+				require.NoError(t, os.Symlink(s.outside, filepath.Join(home, "steamcmd")))
+
+				return filepath.Join(home, "steamcmd"), []string{s.outside, s.secret}
+			},
+			wantReason: func(s *installStand, uid int) string {
+				return filepath.Join(filepath.Dir(s.cfg.WorkPath), "home") +
+					" belongs to the user with uid " + strconv.Itoa(uid)
+			},
+		},
+		{
+			name: "link_of_root_on_the_way",
+			prepare: func(t *testing.T, s *installStand, _, _ int) (string, []string) {
+				t.Helper()
+
+				steamCMD := givenNeighbour(t, filepath.Join(s.cfg.WorkPath, "steamcmd"))
+				linked := filepath.Join(filepath.Dir(s.cfg.WorkPath), "linked")
+				require.NoError(t, os.Symlink(s.cfg.WorkPath, linked))
+
+				return filepath.Join(linked, "steamcmd"), []string{steamCMD, filepath.Join(steamCMD, "server.cfg")}
+			},
+			wantReason: func(*installStand, int) string {
+				return `"linked" is a symlink on the way`
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		for kind := range installatorKinds {
+			t.Run(tt.name+"/"+kind, func(t *testing.T) {
+				t.Parallel()
+
+				stand := givenInstallStand(t)
+				uid, gid := requireRootAndTenant(t, stand)
+				stand.resolveLinks(t)
+
+				steamCMD, kept := tt.prepare(t, stand, uid, gid)
+				stand.cfg.SteamCMDPath = steamCMD
+
+				before := make([]fileOwnership, 0, len(kept))
+				for _, path := range kept {
+					before = append(before, ownershipOf(t, path))
+				}
+
+				err := stand.install(kind, steamRule())
+
+				require.NoError(t, err)
+				stand.assertOutsideUntouched(t)
+
+				for i, path := range kept {
+					assert.Equal(t, before[i], ownershipOf(t, path), "%s keeps its group and mode", path)
+				}
+
+				assert.Contains(
+					t, stand.output.String(),
+					"Warning: steamcmd directory "+steamCMD+" is not shared with the game server group: "+
+						tt.wantReason(stand, uid),
+				)
+				assert.Contains(t, stand.executor.command, "+app_update 90", "steamcmd is started all the same")
+			})
+		}
+	}
+}
+
+func tenantWorkDir(s *installStand, uid int) string {
+	return s.cfg.WorkPath + " belongs to the user with uid " + strconv.Itoa(uid)
 }

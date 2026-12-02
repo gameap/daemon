@@ -15,6 +15,20 @@ func TestInit_ToolsPathNotSet_InitializedDefaultToolsPath(t *testing.T) {
 
 	assert.Nil(t, err)
 	assert.Equal(t, "/tmp/config_test/tools", cfg.ToolsPath)
+	assert.Equal(t, "/tmp/config_test/tools", cfg.ToolsDir())
+	assert.Empty(t, cfg.ConfiguredToolsPath(), "the default is not configured")
+}
+
+func TestInit_ToolsPathSet(t *testing.T) {
+	for _, toolsPath := range []string{"/opt/gameap-tools", "/tmp/config_test/tools"} {
+		cfg := givenValidConfig(t)
+		cfg.ToolsPath = toolsPath
+
+		require.NoError(t, cfg.Init())
+
+		assert.Equal(t, toolsPath, cfg.ToolsPath)
+		assert.Equal(t, toolsPath, cfg.ConfiguredToolsPath())
+	}
 }
 
 func TestValidate(t *testing.T) {

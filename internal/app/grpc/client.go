@@ -139,6 +139,7 @@ type GatewayClient struct {
 	wg            sync.WaitGroup
 	shutdownDelay atomic.Pointer[time.Duration]
 	fileOpSem     *semaphore.Weighted
+	consoleLogs   consoleLogDispatch
 }
 
 func NewGatewayClient(
@@ -541,7 +542,7 @@ func (c *GatewayClient) handleMessage(ctx context.Context, msg *pb.GatewayMessag
 		}
 
 	case *pb.GatewayMessage_ConsoleLogRequest:
-		c.handleConsoleLog(ctx, msg.RequestId, payload.ConsoleLogRequest)
+		c.runConsoleLog(ctx, msg.RequestId, payload.ConsoleLogRequest)
 
 	case *pb.GatewayMessage_StatusRequest:
 		c.Send(&pb.DaemonMessage{
@@ -656,25 +657,6 @@ func (c *GatewayClient) handleShutdownMessage(shutdown *pb.ShutdownNotification)
 		c.shutdownDelay.Store(&delay)
 	}
 	c.closeStream()
-}
-
-func (c *GatewayClient) handleConsoleLog(
-	ctx context.Context, requestID string, req *pb.ConsoleLogRequest,
-) {
-	if c.consoleLogHandler == nil {
-		return
-	}
-	resp, err := c.consoleLogHandler.HandleConsoleLogRequest(ctx, requestID, req)
-	if err != nil {
-		log.WithError(err).Error("Failed to handle console log request")
-		return
-	}
-	c.Send(&pb.DaemonMessage{
-		RequestId: requestID,
-		Payload: &pb.DaemonMessage_ConsoleLogResponse{
-			ConsoleLogResponse: resp,
-		},
-	})
 }
 
 func (c *GatewayClient) handleHTTPProxy(

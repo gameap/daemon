@@ -1,2 +1,6 @@
 /cmd/gameap-daemon/gameap-daemon
 /var/
+*.swp
+*.swo
+.*.sw?
+*~

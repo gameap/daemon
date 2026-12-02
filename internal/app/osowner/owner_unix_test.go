@@ -4,6 +4,7 @@ package osowner
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -63,6 +64,8 @@ func TestApplyRecursiveInRoot_DoesNotFollowSymlinks(t *testing.T) {
 	if !isRootUser() {
 		t.Skip("changing the owner of files requires root")
 	}
+
+	withHardLinksProtected(t, true)
 
 	tree, outsideDir, outsideFile := tenantTree(t)
 	dirBefore := ownershipOf(t, outsideDir)
@@ -137,4 +140,93 @@ func TestApplyRecursiveInRoot_StaysInsideTheRoot(t *testing.T) {
 
 	assert.Equal(t, before, ownershipOf(t, filepath.Join(neighbour, "secret.cfg")))
 	assert.Zero(t, ownershipOf(t, neighbour).uid)
+}
+
+// Whether the daemon runs as root is told by the effective uid and not by the
+// name of its user, which uid 0 need not go by.
+func TestIsRootUser_FollowsTheEffectiveUID(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, os.Geteuid() == 0, isRootUser())
+}
+
+// uidsApartEnv has the test binary check isRootUser in a process of its own:
+// the check changes the uids of the whole process.
+const uidsApartEnv = "GAMEAP_TEST_IS_ROOT_USER_UIDS_APART"
+
+// The name of the user of a process goes by its real uid, and what the process
+// may do by its effective one. A check by name took a daemon that runs as root
+// under the name of another user for one that is not root, and left the files
+// it was to hand over to a game server owned by root.
+func TestIsRootUserAsRoot_RealAndEffectiveUIDsApart(t *testing.T) {
+	if os.Getenv(uidsApartEnv) != "" {
+		checkIsRootUserWithUIDsApart(t)
+
+		return
+	}
+
+	if os.Geteuid() != 0 {
+		t.Skip("setting the uids of a process apart requires root")
+	}
+
+	t.Parallel()
+
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
+	cmd.Env = append(os.Environ(), uidsApartEnv+"=1")
+
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	assert.Contains(t, string(out), "--- PASS: "+t.Name(), "the check has to run")
+}
+
+func checkIsRootUserWithUIDsApart(t *testing.T) {
+	t.Helper()
+
+	const nobody = 65534
+
+	require.NoError(t, syscall.Setreuid(nobody, 0))
+	assert.True(t, isRootUser(), "real uid %d, effective uid %d", os.Getuid(), os.Geteuid())
+
+	require.NoError(t, syscall.Setreuid(0, nobody))
+	assert.False(t, isRootUser(), "real uid %d, effective uid %d", os.Getuid(), os.Geteuid())
+}
+
+// Options that are resolved carry the ids found, and their user is not looked
+// up again: an archive gives the owner to every entry it unpacks, and used to
+// look the user up for each of them.
+func TestResolvedAsRoot_IsNotLookedUpAgain(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("users are looked up by a daemon that runs as root only")
+	}
+
+	opts, err := Resolved(Options{User: "root"})
+	require.NoError(t, err)
+
+	// A name that no longer resolves fails any lookup.
+	opts.User = "nonexistentuser_4j2k9c"
+
+	uid, gid, ok, err := Resolve(opts)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Zero(t, uid)
+	assert.Zero(t, gid)
+
+	tree := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(tree, "server.cfg"), nil, 0o644))
+	require.NoError(t, ApplyRecursiveInRoot(openRoot(t, tree), opts))
+
+	gid, ok, err = resolveGroupID(opts)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Zero(t, gid)
+}
+
+func TestResolvedAsRoot_UnknownUser(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("users are looked up by a daemon that runs as root only")
+	}
+
+	_, err := Resolved(Options{User: "nonexistentuser_4j2k9c"})
+
+	require.Error(t, err)
 }

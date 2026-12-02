@@ -85,4 +85,19 @@ type ExecutorOptions struct {
 	FallbackWorkDir string
 	UID             string
 	GID             string
+
+	// SearchWorkDir makes a bare program name, one without a path separator,
+	// be looked up in WorkDir before PATH. Only the commands of a game server
+	// set it: their WorkDir is the server directory, and the start command
+	// names a program shipped with the server. Any other command finds a bare
+	// name in PATH alone, because the directory it runs in may be one a tenant
+	// writes to, and a file put there under the name of a system program would
+	// run instead of it. A name with a separator, like ./run.sh, is resolved
+	// against WorkDir either way.
+	//
+	// A command that sets it is also not held to what a root daemon requires
+	// of the programs it runs as root (see components.ExecWithWriterArgs): the
+	// files of a game server belong to its tenant, and running them is what
+	// such a command is for.
+	SearchWorkDir bool
 }

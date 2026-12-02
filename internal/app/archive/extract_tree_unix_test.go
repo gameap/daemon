@@ -305,25 +305,38 @@ func TestExtractTree_DirectoryMeetsASymlink(t *testing.T) {
 		{name: "cstrike/addons/plugins.ini", body: "plugins"},
 	}
 
+	// leftOut is a link the entries below are left out for: the link, what it
+	// leads to, and how many entries each archive has at or below it.
+	type leftOut struct {
+		link    string
+		target  func(dir, outsideDir string) string
+		entries map[string]int
+	}
+
 	tests := []struct {
 		name string
 		// plant replaces cstrike/addons, or cstrike, with a symlink.
-		plant     func(t *testing.T, dir, outsideDir string)
-		wantError string
-		wantFile  string
+		plant       func(t *testing.T, dir, outsideDir string)
+		wantError   string
+		wantLeftOut *leftOut
+		wantFile    string
 	}{
 		{
-			name: "link_out_of_the_destination_stops_the_run",
+			name: "link_out_of_the_destination_is_left_out_and_reported",
 			plant: func(t *testing.T, dir, outsideDir string) {
 				t.Helper()
 
 				require.NoError(t, os.Mkdir(filepath.Join(dir, "cstrike"), 0o755))
 				require.NoError(t, os.Symlink(outsideDir, filepath.Join(dir, "cstrike", "addons")))
 			},
-			wantError: `"cstrike/addons" is a symlink that is not followed inside the destination`,
+			wantLeftOut: &leftOut{
+				link:    "cstrike/addons",
+				target:  func(_, outsideDir string) string { return outsideDir },
+				entries: map[string]int{"archive_names_the_directory": 2, "archive_names_only_the_file_inside": 1},
+			},
 		},
 		{
-			name: "relative_link_out_of_the_destination_stops_the_run",
+			name: "relative_link_out_of_the_destination_is_left_out_and_reported",
 			plant: func(t *testing.T, dir, outsideDir string) {
 				t.Helper()
 
@@ -333,26 +346,42 @@ func TestExtractTree_DirectoryMeetsASymlink(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, os.Symlink(rel, filepath.Join(dir, "cstrike", "addons")))
 			},
-			wantError: `"cstrike/addons" is a symlink that is not followed inside the destination`,
+			wantLeftOut: &leftOut{
+				link: "cstrike/addons",
+				target: func(dir, outsideDir string) string {
+					rel, _ := filepath.Rel(filepath.Join(dir, "cstrike"), outsideDir)
+
+					return rel
+				},
+				entries: map[string]int{"archive_names_the_directory": 2, "archive_names_only_the_file_inside": 1},
+			},
 		},
 		{
-			name: "link_out_of_the_destination_on_the_way_stops_the_run",
+			name: "link_out_of_the_destination_on_the_way_is_left_out_and_reported",
 			plant: func(t *testing.T, dir, outsideDir string) {
 				t.Helper()
 
 				require.NoError(t, os.Symlink(outsideDir, filepath.Join(dir, "cstrike")))
 			},
-			wantError: `"cstrike" is a symlink that is not followed inside the destination`,
+			wantLeftOut: &leftOut{
+				link:    "cstrike",
+				target:  func(_, outsideDir string) string { return outsideDir },
+				entries: map[string]int{"archive_names_the_directory": 3, "archive_names_only_the_file_inside": 1},
+			},
 		},
 		{
-			name: "link_to_nowhere_stops_the_run",
+			name: "link_to_nowhere_is_left_out_and_reported",
 			plant: func(t *testing.T, dir, _ string) {
 				t.Helper()
 
 				require.NoError(t, os.Mkdir(filepath.Join(dir, "cstrike"), 0o755))
 				require.NoError(t, os.Symlink("absent", filepath.Join(dir, "cstrike", "addons")))
 			},
-			wantError: `"cstrike/addons" is a symlink that is not followed inside the destination`,
+			wantLeftOut: &leftOut{
+				link:    "cstrike/addons",
+				target:  func(_, _ string) string { return "absent" },
+				entries: map[string]int{"archive_names_the_directory": 2, "archive_names_only_the_file_inside": 1},
+			},
 		},
 		{
 			name: "link_to_a_file_stops_the_run",
@@ -397,22 +426,77 @@ func TestExtractTree_DirectoryMeetsASymlink(t *testing.T) {
 				)
 
 				assertOutsideUntouched(t, outsideDir, outside)
+				assert.NoFileExists(t, filepath.Join(dir, "cstrike", "absent"))
 
-				if tt.wantError != "" {
+				switch {
+				case tt.wantError != "":
 					require.Error(t, err)
 					assert.Contains(t, err.Error(), tt.wantError)
+					assert.False(t, IsSourceError(err), "the tree is in the way, not the archive")
 					assert.Nil(t, res)
-					assert.NoFileExists(t, filepath.Join(dir, "cstrike", "absent"))
+				case tt.wantLeftOut != nil:
+					require.NoError(t, err)
+					require.Len(t, res.UnfollowedLinks, 1)
 
-					return
+					got := res.UnfollowedLinks[0]
+					assert.Equal(t, tt.wantLeftOut.link, got.Link)
+					assert.Equal(t, tt.wantLeftOut.target(dir, outsideDir), got.Target)
+					assert.Equal(t, tt.wantLeftOut.entries[archiveName], got.Entries)
+					assert.NotEmpty(t, got.Reason)
+					assert.Empty(t, res.SkippedLinks)
+				default:
+					require.NoError(t, err)
+					assert.Empty(t, res.UnfollowedLinks)
+					assertRegularFile(t, filepath.Join(dir, filepath.FromSlash(tt.wantFile)), "plugins", 0o644)
+					assertSymlink(t, filepath.Join(dir, "cstrike", "addons"), "../shared/addons")
 				}
-
-				require.NoError(t, err)
-				assertRegularFile(t, filepath.Join(dir, filepath.FromSlash(tt.wantFile)), "plugins", 0o644)
-				assertSymlink(t, filepath.Join(dir, "cstrike", "addons"), "../shared/addons")
 			})
 		}
 	}
+}
+
+// What an update unpacks below a link of the tree that is not followed is
+// left out, and the rest of the archive goes in: an archive is not turned away
+// for what the tree it is unpacked into holds.
+func TestExtractTree_EntriesBelowALinkNotFollowedAreLeftOut(t *testing.T) {
+	t.Parallel()
+
+	root, dir := treeDestination(t)
+	outsideDir, outside := outsideFile(t)
+	require.NoError(t, os.Symlink(outsideDir, filepath.Join(dir, "maps")))
+
+	archive := buildTarGz(t, []tarEntry{
+		{name: "hlds_run", body: "#!/bin/sh", mode: 0o755},
+		{name: "maps/", typeflag: tar.TypeDir, mode: 0o755},
+		{name: "maps/de_dust2.bsp", body: "bsp"},
+		{name: "maps/de_dust2_copy.bsp", typeflag: tar.TypeLink, linkname: "maps/de_dust2.bsp"},
+		{name: "maps/sub/", typeflag: tar.TypeDir, mode: 0o755},
+		{name: "maps/sub/passwd", body: "root::0:0"},
+		{name: "maps/sub/link", typeflag: tar.TypeSymlink, linkname: "../de_dust2.bsp"},
+		{name: "valve/", typeflag: tar.TypeDir, mode: 0o755},
+		{name: "valve/server.cfg", body: "hostname"},
+		{name: "valve/de_dust2.bsp", typeflag: tar.TypeLink, linkname: "maps/de_dust2.bsp"},
+	})
+
+	res, err := ExtractTree(context.Background(), openArchive(t, archive), "game.tar.gz", root, TreeOptions{})
+
+	require.NoError(t, err)
+	assertOutsideUntouched(t, outsideDir, outside)
+	assertRegularFile(t, filepath.Join(dir, "hlds_run"), "#!/bin/sh", 0o755)
+	assertRegularFile(t, filepath.Join(dir, "valve", "server.cfg"), "hostname", 0o644)
+	assert.NoFileExists(t, filepath.Join(dir, "valve", "de_dust2.bsp"), "the copy of a file left out is left out")
+	assertSymlink(t, filepath.Join(dir, "maps"), outsideDir)
+
+	require.Len(t, res.UnfollowedLinks, 1)
+	assert.Equal(t, "maps", res.UnfollowedLinks[0].Link)
+	assert.Equal(t, outsideDir, res.UnfollowedLinks[0].Target)
+	assert.Equal(t, 6, res.UnfollowedLinks[0].Entries)
+	assert.Equal(t, int64(3), res.FilesProcessed)
+
+	// A symlink entry is checked for where it leads before it is placed, and
+	// left out as one that leads out.
+	require.Len(t, res.SkippedLinks, 1)
+	assert.Equal(t, "maps/sub/link", res.SkippedLinks[0].Name)
 }
 
 func TestExtractTree_DirectoryMeetsAFile(t *testing.T) {

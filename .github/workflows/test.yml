@@ -96,6 +96,81 @@ jobs:
         run: go test -race -v $(go list ./... | grep -v /test/)
       - name: Functional Tests
         run: go test -list -race ./test/functional/...
+
+  test-root:
+    runs-on: ubuntu-latest
+    # The code under test runs as root here, where it can read the token out of
+    # the runner: the job gets one that can only read the repository.
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Set up dependencies
+        run: go mod download
+
+      # The installation tests hand the files of a game server to these users.
+      - name: Create game server users
+        run: |
+          sudo useradd --system --no-create-home gameap-user
+          sudo useradd --system --no-create-home gameap
+
+      # The test binaries are built as the runner user and run as root, the
+      # way the daemon runs: the ...AsRoot tests skip themselves otherwise.
+      - name: Unit Tests as root
+        run: go test -race -v -count=1 -exec 'sudo -E' $(go list ./... | grep -v /test/)
+
+  test-windows:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      # Go source checked out with CRLF line endings fails gofmt.
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Set up dependencies
+        run: go mod download
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.14.0
+          args: --timeout=10m
+
+      # The unit tests have never run on Windows. The step does not fail the
+      # job until they pass, and becomes required then. It runs after a failed
+      # build, vet or lint as well, so that those do not hide its results.
+      - name: Unit Tests
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        run: go test -v -count=1 $(go list ./... | grep -v /test/)
+
   finish:
     needs: test
     runs-on: ubuntu-latest

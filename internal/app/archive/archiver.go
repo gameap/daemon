@@ -72,6 +72,12 @@ type Result struct {
 	Format pb.ArchiveFormat
 	// SkippedLinks are the symlink entries ExtractTree left out.
 	SkippedLinks []SkippedLink
+	// UnfollowedLinks are the symlinks of the destination ExtractTree did not
+	// unpack through, with the entries it left out below each of them.
+	UnfollowedLinks []UnfollowedLink
+	// StrippedPrefixes are what ExtractTree took off the front of absolute
+	// entry names, each once, in the order the names came.
+	StrippedPrefixes []string
 }
 
 // ProgressFunc is invoked after each processed entry (it may be nil).

@@ -19,9 +19,16 @@ var secretAssignmentPattern = regexp.MustCompile(
 	`(?i)\b(` + secretKeys + `)=([ \t]*)("[^"]*"|'[^']*'|\S+)`,
 )
 
-// secretAssignmentKeyPattern matches a bare "key=" argument, the form sc.exe takes once such a
-// command line has been split into an argument vector and the value stands on its own.
-var secretAssignmentKeyPattern = regexp.MustCompile(`(?i)^(?:` + secretKeys + `)=$`)
+// secretArgumentPattern matches a "key=value" assignment of a credential in an argument of an
+// argument vector. The quotes that held a value with blanks together on a command line are gone
+// once it has been split, so nothing tells where the value ends: it is taken to run to the end
+// of the argument.
+var secretArgumentPattern = regexp.MustCompile(`(?is)\b((?:` + secretKeys + `)=).+$`)
+
+// secretAssignmentKeyPattern matches an argument that ends in a bare "key=", the form sc.exe
+// takes once such a command line has been split into an argument vector and the value stands on
+// its own.
+var secretAssignmentKeyPattern = regexp.MustCompile(`(?i)\b(?:` + secretKeys + `)=$`)
 
 // secretFlagPattern matches a credential passed as the argument following a flag, such as
 // "--password s3cret". It is the same rule secretFlags applies to an argument vector, for a
@@ -63,7 +70,7 @@ func redactArgs(args []string) []string {
 			redacted[i] = redactedPlaceholder
 			redactValue = false
 		default:
-			redacted[i] = redactCommand(arg)
+			redacted[i] = redactCommand(secretArgumentPattern.ReplaceAllString(arg, "${1}"+redactedPlaceholder))
 
 			_, isFlag := secretFlags[strings.ToLower(arg)]
 			if isFlag || secretAssignmentKeyPattern.MatchString(arg) {

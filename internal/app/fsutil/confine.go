@@ -61,6 +61,41 @@ func WithRoot(root string) ConfineOption {
 	}
 }
 
+// WithReservedDirs names directories of the node that are no game server
+// directory, such as the steamcmd and the tools directory, by their paths.
+// OpenDir refuses to open one of them, or a directory holding one, as the
+// directory of a game server. An empty path names nothing.
+//
+// What each path leads to is looked up here, and again whenever a directory is
+// checked. Whoever can write to the directory holding one can rename it, and
+// the name finds it no longer: the directory found here is refused under any
+// name it is given later. Options made as the daemon starts hold the
+// directories it started with.
+func WithReservedDirs(dirs ...string) ConfineOption {
+	reserved := make([]reservedDir, 0, len(dirs))
+
+	for _, dir := range dirs {
+		if dir != "" {
+			reserved = append(reserved, reservedDir{path: dir, named: dirAndAbove(dir)})
+		}
+	}
+
+	return func(c *Confiner) {
+		c.reserved = append(c.reserved, reserved...)
+	}
+}
+
+// WithServerUser names the user the game server runs as whose directory OpenDir
+// or OpenOwnDir opens: its su_user, or for an empty name the user of the
+// daemon, which is also taken where the option is not given. A directory
+// reached through a symlink has to belong to root or to that user, see
+// checkOwnDir.
+func WithServerUser(user string) ConfineOption {
+	return func(c *Confiner) {
+		c.serverUser = user
+	}
+}
+
 // Confiner places request paths inside the directory they must not leave.
 //
 // The work directory is shared by every game server of the node, and the files
@@ -119,12 +154,21 @@ func WithRoot(root string) ConfineOption {
 type Confiner struct {
 	workDir    string
 	serverDirs ServerDirLister
-	root       string
+	// tenants, when set, is serverDirs, which tells the user each game server
+	// runs as too, see WithServerTenants.
+	tenants  ServerTenantLister
+	root     string
+	reserved []reservedDir
+	// serverUser is the user the game server runs as whose directory OpenDir
+	// opens, see WithServerUser.
+	serverUser string
+	// lookup returns the tenant of a game server that runs as a user.
+	lookup func(user string) (Tenant, error)
 }
 
 // NewConfiner creates a Confiner anchored at workDir.
 func NewConfiner(workDir string, opts ...ConfineOption) *Confiner {
-	c := &Confiner{workDir: workDir}
+	c := &Confiner{workDir: workDir, lookup: tenantNamed}
 	for _, opt := range opts {
 		opt(c)
 	}
@@ -148,13 +192,25 @@ type Confined struct {
 	// boundary of its own. The names are the ones known when the path was
 	// placed: an operation that lasts asks StillInnermost as it goes on.
 	Innermost bool
+	// Tenant is the user the game server runs as whose directory Root stands
+	// in, or lies in: the one the request is made for, see WithServerTenants.
+	// It is the zero Tenant for a path no game server directory confines, and
+	// where the confiner is not told the users.
+	Tenant Tenant
 
 	// known are the names the daemon knows the directory of Root by, as a
 	// boundary.
 	known []string
+	// release ends the change the path was placed for, see ResolveChange.
+	release func()
 }
 
 func (c *Confined) Close() error {
+	if c.release != nil {
+		c.release()
+		c.release = nil
+	}
+
 	return c.Root.Close()
 }
 
@@ -190,7 +246,7 @@ func (c *Confiner) IsServerDir(info os.FileInfo) bool {
 		return false
 	}
 
-	work, err := os.OpenRoot(c.workDir)
+	work, err := openRootAt(c.workDir)
 	if err != nil {
 		return false
 	}
@@ -233,7 +289,7 @@ func (c *Confiner) Resolve(p string, target Target) (*Confined, error) {
 		return nil, err
 	}
 
-	work, err := os.OpenRoot(c.workDir)
+	work, err := openRootAt(c.workDir)
 	if err != nil {
 		return nil, errors.Wrap(err, "work directory unavailable")
 	}
@@ -249,13 +305,23 @@ func (c *Confiner) Resolve(p string, target Target) (*Confined, error) {
 // daemon knows them.
 type bounds struct {
 	servers []string
+	// users holds the user each game server of servers runs as, in that order,
+	// when tenants is set, see WithServerTenants.
+	users   []string
+	tenants bool
 	// root is the request root. It is empty when the request names none, or
 	// names the work directory, which confines every path already.
 	root string
+
+	workDir  string
+	reserved []reservedDir
+	lookup   func(user string) (Tenant, error)
 }
 
 func (c *Confiner) bounds() (bounds, error) {
-	b := bounds{servers: c.serverNames()}
+	b := bounds{workDir: c.workDir, reserved: c.reserved, lookup: c.lookup}
+	b.servers, b.users = c.gameServers()
+	b.tenants = c.tenants != nil
 
 	if c.root == "" {
 		return b, nil
@@ -276,19 +342,35 @@ func (c *Confiner) bounds() (bounds, error) {
 // serverNames returns the game server directories that can be a boundary: a
 // name the work directory cannot hold, or the work directory itself, is none.
 func (c *Confiner) serverNames() []string {
-	if c.serverDirs == nil {
-		return nil
-	}
+	names, _ := c.gameServers()
 
-	var names []string
+	return names
+}
 
-	for _, serverDir := range c.serverDirs.ServerDirs() {
-		if dir, err := RootRel(serverDir); err == nil && dir != "." {
-			names = append(names, dir)
+// gameServers returns the game server directories that can be a boundary, see
+// serverNames, and, where the confiner is told them, the users the game
+// servers run as, in the same order. For requests made for the tenants, the
+// directories the daemon holds are among them, see heldTenants.
+func (c *Confiner) gameServers() (names, users []string) {
+	var servers []ServerDir
+
+	switch {
+	case c.tenants != nil:
+		servers = heldTenants(c.workDir, c.tenants.ServerTenants())
+	case c.serverDirs != nil:
+		for _, dir := range c.serverDirs.ServerDirs() {
+			servers = append(servers, ServerDir{Dir: dir})
 		}
 	}
 
-	return names
+	for _, server := range servers {
+		if dir, err := RootRel(server.Dir); err == nil && dir != "." {
+			names = append(names, dir)
+			users = append(users, server.User)
+		}
+	}
+
+	return names, users
 }
 
 // boundary is a leading part of a request path that names a directory the
@@ -383,20 +465,25 @@ func (b bounds) named(rel string, target Target) ([]boundary, bool) {
 }
 
 // openNamed opens the boundaries rel spells out, each from inside the one
-// before it.
+// before it. Each is opened as a directory, see openRootIn: the tenant of the
+// directory holding one can put a FIFO in its place, which every request
+// confined to it would wait on.
 func (b bounds) openNamed(work *os.Root, rel string, named []boundary) (*Confined, error) {
 	placed := &Confined{Root: work, Scope: "."}
 	inServer := false
 
-	for _, bound := range named {
+	for i, bound := range named {
 		dir := rel[:bound.end]
 
-		next, err := placed.Root.OpenRoot(relativeTo(dir, placed.Scope))
+		next, err := openRootIn(placed.Root, relativeTo(dir, placed.Scope))
 		if err != nil {
 			// A boundary that is not on disk yet holds nothing a tenant could
 			// have planted: whatever the operation creates below it is created
-			// by the daemon, from the enclosing root.
-			if errors.Is(err, os.ErrNotExist) {
+			// by the daemon, from the enclosing root. Not for the tenant of a
+			// game server directory still ahead, though: the rest of the path
+			// would be resolved from the enclosing root by the rules of the
+			// node, through whatever the tenant puts under the name meanwhile.
+			if errors.Is(err, os.ErrNotExist) && !b.forTenants(named[i:]) {
 				break
 			}
 
@@ -409,6 +496,16 @@ func (b bounds) openNamed(work *os.Root, rel string, named []boundary) (*Confine
 
 		placed.Root, placed.Scope = next, dir
 		inServer = inServer || bound.server
+
+		if !bound.server {
+			continue
+		}
+
+		if placed.Tenant, err = b.tenantIn(next, dir, []string{dir}); err != nil {
+			_ = next.Close()
+
+			return nil, err
+		}
 	}
 
 	placed.Rel = relativeTo(rel, placed.Scope)
@@ -542,18 +639,25 @@ type placer struct {
 
 	inRoot   bool
 	inServer bool
+	// spelledOutside is set where the request has a root and its path is not
+	// spelled inside it: the path ends in the root only where the walk enters it.
+	spelledOutside bool
 	// nested is set while the daemon knows a game server directory by a name
 	// below the boundary the walk stands in.
 	nested bool
 	// known are the names the daemon knows that boundary by.
 	known []string
-	hops  int
+	// tenant is the one of the innermost game server directory the walk has
+	// entered.
+	tenant Tenant
+	hops   int
 }
 
 // place walks rel down from work, telling the boundaries by seen. The root of
 // what it returns is work or one it opened; nothing else is left open.
 func (b bounds) place(work *os.Root, seen landmarks, rel string, target Target) (*Confined, error) {
 	p := &placer{bounds: b, seen: seen, work: work, root: work, scope: ".", at: ".", nested: b.holds(".")}
+	p.spelledOutside = b.root != "" && !below(rel, b.root)
 
 	var names []string
 	if rel != "." {
@@ -583,11 +687,23 @@ func (b bounds) place(work *os.Root, seen landmarks, rel string, target Target) 
 		return nil, ErrPathOutsideConfinement
 	}
 
+	// Unless it is the directory of a game server, and the request one made for
+	// its tenant, see openNamed: the request names it as an entry here.
+	if b.root != "" && !p.inRoot && b.forTenants([]boundary{{server: slices.Contains(b.servers, b.root)}}) {
+		p.leave()
+
+		return nil, errors.Wrapf(
+			&os.PathError{Op: "open", Path: b.root, Err: os.ErrNotExist},
+			"failed to open confinement directory %q", b.root,
+		)
+	}
+
 	return &Confined{
 		Root:      p.root,
 		Rel:       p.at,
 		Scope:     p.scope,
 		Innermost: p.inServer && !p.nested,
+		Tenant:    p.tenant,
 		known:     p.known,
 	}, nil
 }
@@ -777,13 +893,28 @@ func (p *placer) cross(info os.FileInfo) error {
 		return nil
 	}
 
+	// A path not spelled inside the request root that enters the directory of a
+	// game server which neither the name of the root nor a leading part of it
+	// leads to is refused as outside the root, before the directory is asked
+	// whether the daemon holds it or whose it is: neither is told to a request
+	// confined elsewhere. os.Root keeps the walk in that directory from here on.
+	// Where the name of the root is a link into the middle of it, only a path
+	// spelled inside the root goes on to the root.
+	if isServer && !isRoot && !p.inRoot && p.spelledOutside && !p.towardsRoot(info) {
+		return ErrPathOutsideConfinement
+	}
+
+	servers := slices.Clip(known)
+
 	if isRoot {
 		known = append(known, p.bounds.root)
 	}
 
 	dir := path.Join(p.scope, p.at)
 
-	inner, err := p.root.OpenRoot(p.at)
+	// Opened as a directory: a FIFO put under the name since it was looked at
+	// is refused rather than waited on, see openRootIn.
+	inner, err := openRootIn(p.root, p.at)
 	if err != nil {
 		return errors.Wrapf(err, "failed to open confinement directory %q", dir)
 	}
@@ -804,6 +935,17 @@ func (p *placer) cross(info os.FileInfo) error {
 		return errors.Errorf("confinement directory %q was replaced while it was being opened", dir)
 	}
 
+	if isServer {
+		tenant, err := p.bounds.tenantIn(inner, dir, servers)
+		if err != nil {
+			_ = inner.Close()
+
+			return err
+		}
+
+		p.tenant = tenant
+	}
+
 	p.leave()
 
 	p.root, p.scope, p.at = inner, dir, "."
@@ -813,6 +955,19 @@ func (p *placer) cross(info os.FileInfo) error {
 	p.nested = slices.ContainsFunc(known, p.bounds.holds)
 
 	return nil
+}
+
+// towardsRoot reports whether info, a directory the walk found before it
+// entered the request root, is where the name of the root, or a leading part
+// of it, leads now.
+func (p *placer) towardsRoot(info os.FileInfo) bool {
+	for dir := p.bounds.root; dir != "."; dir = path.Dir(dir) {
+		if found := dirAt(p.work, dir); found != nil && os.SameFile(found, info) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // below reports whether rel is dir or lies under it, going by the names.

@@ -37,7 +37,7 @@ func createSingle(
 		}
 	}()
 
-	n, err := copySource(e.root, e.rel, stream, acc.bytesLeft())
+	n, err := copySource(e, stream, acc.bytesLeft())
 	if err != nil {
 		return err
 	}

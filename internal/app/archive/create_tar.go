@@ -142,7 +142,7 @@ func createTar(
 
 		var n int64
 		if hdr.Typeflag == tar.TypeReg {
-			n, err = copySource(e.root, e.rel, tw, acc.bytesLeft())
+			n, err = copySource(e, tw, acc.bytesLeft())
 			if err != nil {
 				return err
 			}

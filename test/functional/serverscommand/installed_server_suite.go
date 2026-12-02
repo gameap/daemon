@@ -4,6 +4,7 @@ import (
 	"os"
 
 	"github.com/gameap/daemon/internal/app/fsutil"
+	"github.com/gameap/daemon/test/functional"
 )
 
 type InstalledServerSuite struct {
@@ -21,6 +22,8 @@ func (suite *InstalledServerSuite) SetupTest() {
 	if err != nil {
 		suite.T().Fatal()
 	}
+
+	functional.GiveServerDirToServerUser(suite.T(), suite.WorkPath, suite.WorkPath+"/server")
 
 	suite.Cfg.WorkPath = suite.WorkPath
 }

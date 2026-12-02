@@ -1,6 +1,7 @@
 package fsutil
 
 import (
+	"context"
 	"os"
 
 	"github.com/pkg/errors"
@@ -28,13 +29,13 @@ func moveByCopy(srcRoot *os.Root, src string, dstRoot *os.Root, dst string) erro
 	}
 
 	if err := CopyTree(srcRoot, src, dstRoot, dst, CopyOptions{}); err != nil {
-		_ = dstRoot.RemoveAll(dst)
+		_ = RemoveAll(context.Background(), dstRoot, dst)
 
 		return err
 	}
 
-	if err := srcRoot.RemoveAll(src); err != nil {
-		return errors.Wrap(err, "failed to remove the source after copying it")
+	if err := RemoveAll(context.Background(), srcRoot, src); err != nil {
+		return errors.WithMessage(err, "failed to remove the source after copying it")
 	}
 
 	return nil

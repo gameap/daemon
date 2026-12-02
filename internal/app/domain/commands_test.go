@@ -9,11 +9,28 @@ import (
 )
 
 type fakeWorkDirReader struct {
-	workDir string
+	workDir  string
+	toolsDir string
 }
 
 func (f fakeWorkDirReader) WorkDir() string {
 	return f.workDir
+}
+
+func (f fakeWorkDirReader) ToolsDir() string {
+	return f.toolsDir
+}
+
+// The tools directory can be moved out of the work directory, see
+// config.RelocateUnsafeToolsPath, and the placeholder has to follow it.
+func TestReplaceShortCodes_NodePaths(t *testing.T) {
+	cfg := fakeWorkDirReader{workDir: "/srv/gameap", toolsDir: "/var/lib/gameap-daemon/tools"}
+	server := newTestServerForVars(nil, nil, nil)
+
+	result, err := ReplaceShortCodes("{node_tools_path}/amxxpc {node_work_path}/servers", cfg, server)
+
+	require.NoError(t, err)
+	assert.Equal(t, "/var/lib/gameap-daemon/tools/amxxpc /srv/gameap/servers", result)
 }
 
 func TestReplaceShortCodes_ReplacesBuiltinPlaceholders(t *testing.T) {
@@ -116,9 +133,39 @@ func TestMakeFullCommand_InjectsServerCommand(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t,
-		"./wrapper --ip 127.0.0.1 -- ./run.sh +set hostname 'Settings Hostname'",
+		[]string{"./wrapper", "--ip", "127.0.0.1", "--", "./run.sh", "+set", "hostname", "Settings Hostname"},
 		result,
 	)
+}
+
+// The scripts built with MakeFullCommand run as root on a daemon that runs as
+// root. A value used to be substituted into the template before the template
+// was split into arguments, so a server variable with a space or a quote in it
+// added arguments of its own to a command root runs.
+func TestMakeFullCommand_ValuesStayWithinTheirArgument(t *testing.T) {
+	cfg := fakeWorkDirReader{workDir: "/work-path"}
+	server := newTestServerForVars(nil, map[string]string{
+		"hostname": `My "Best" Server`,
+		"motd":     `it's ok; rm -rf / --no-preserve-root`,
+		"map":      `de_dust2' --evil 'x`,
+		"empty":    "",
+	}, nil)
+
+	result, err := MakeFullCommand(
+		cfg,
+		server,
+		`/opt/install.sh --name {hostname} --motd "{motd}" --map '{map}' --empty {empty} {command}`,
+		"",
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"/opt/install.sh",
+		"--name", `My "Best" Server`,
+		"--motd", `it's ok; rm -rf / --no-preserve-root`,
+		"--map", `de_dust2' --evil 'x`,
+		"--empty", "",
+	}, result)
 }
 
 func TestReplaceShortCodes_WorkDirDefaultsToServerDir(t *testing.T) {

@@ -142,8 +142,15 @@ func (factory *ServerCommandFactory) makeUpdateCommand(server *domain.Server) co
 }
 
 func (factory *ServerCommandFactory) makeReinstallCommand(server *domain.Server) contracts.GameServerCommand {
+	deleteServer := newDefaultDeleteServer(factory.cfg, factory.executor, factory.processManager, factory.confineOpts...)
+
+	// The installation that follows opens the server directory the way the
+	// deletion does, unless a script installs the files: a directory it would
+	// refuse is not emptied by a delete script first.
+	deleteServer.checkBeforeScript = factory.cfg.Scripts.Install == ""
+
 	return newCommandList(factory.cfg, factory.executor, factory.processManager, []contracts.GameServerCommand{
-		newDefaultDeleteServer(factory.cfg, factory.executor, factory.processManager),
+		deleteServer,
 		newInstallServer(
 			factory.cfg,
 			factory.executor,
@@ -158,7 +165,7 @@ func (factory *ServerCommandFactory) makeReinstallCommand(server *domain.Server)
 }
 
 func (factory *ServerCommandFactory) makeDeleteCommand(_ *domain.Server) contracts.GameServerCommand {
-	return newDefaultDeleteServer(factory.cfg, factory.executor, factory.processManager)
+	return newDefaultDeleteServer(factory.cfg, factory.executor, factory.processManager, factory.confineOpts...)
 }
 
 func makeFullCommand(
@@ -166,7 +173,7 @@ func makeFullCommand(
 	server *domain.Server,
 	commandTemplate string,
 	serverCommand string,
-) (string, error) {
+) ([]string, error) {
 	return domain.MakeFullCommand(cfg, server, commandTemplate, serverCommand)
 }
 

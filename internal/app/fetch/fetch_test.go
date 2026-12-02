@@ -154,6 +154,28 @@ func TestParse_Name(t *testing.T) {
 			wantError: `"https://user:xxxxx@example.com/" names no file`,
 		},
 		{
+			name:   "escaped_slashes_name_no_directory_inside_an_archive",
+			source: "https://example.com/files/a%2F%2Fgame.zip",
+			want:   "game.zip",
+		},
+		{
+			name:   "subdirectory_of_an_archive",
+			source: "https://example.com/files/game.tar.gz//cstrike",
+			wantError: `"https://example.com/files/game.tar.gz//cstrike" has "//" in its path, which named a directory ` +
+				`inside an archive for the library the daemon used to download with and is not supported any more: ` +
+				`link the file itself`,
+		},
+		{
+			name:      "subdirectory_of_an_archive_with_parameters_and_a_password",
+			source:    "https://user:secret@example.com/game.zip//cstrike?archive=zip&token=secret",
+			wantError: `"https://user:xxxxx@example.com/game.zip//cstrike" has "//" in its path`,
+		},
+		{
+			name:      "double_slash_in_the_middle_of_the_path",
+			source:    "https://example.com//files/game.zip",
+			wantError: `has "//" in its path`,
+		},
+		{
 			name:      "ftp",
 			source:    "ftp://example.com/game.zip",
 			wantError: `"ftp://example.com/game.zip": unsupported source, a direct http or https link to a file is expected`,
@@ -254,7 +276,9 @@ func TestParse_Name(t *testing.T) {
 func TestParse_UnsupportedSourceIsRecognizable(t *testing.T) {
 	t.Parallel()
 
-	for _, source := range []string{"ftp://example.com/game.zip", "https://example.com/files/", "game.zip"} {
+	for _, source := range []string{
+		"ftp://example.com/game.zip", "https://example.com/files/", "game.zip", "https://example.com/game.zip//dir",
+	} {
 		_, err := Parse(source)
 
 		require.ErrorIs(t, err, ErrUnsupportedSource, source)

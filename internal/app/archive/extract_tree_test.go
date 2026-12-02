@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"compress/gzip"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -447,9 +448,14 @@ func TestExtractTree_EntryNamesLeavingTheDestination(t *testing.T) {
 			wantError: `archive entry "maps/../../evil.txt" escapes the destination`,
 		},
 		{
-			name:      "absolute_name",
-			entry:     "/etc/evil.txt",
-			wantError: `archive entry "/etc/evil.txt" escapes the destination`,
+			name:      "absolute_name_through_the_parent_directory",
+			entry:     "/../evil.txt",
+			wantError: `archive entry "/../evil.txt" escapes the destination`,
+		},
+		{
+			name:      "name_behind_two_slashes_through_the_parent_directory",
+			entry:     "//../../evil.txt",
+			wantError: `archive entry "//../../evil.txt" escapes the destination`,
 		},
 	}
 
@@ -472,8 +478,75 @@ func TestExtractTree_EntryNamesLeavingTheDestination(t *testing.T) {
 
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.wantError)
+			assert.True(t, IsSourceError(err), "the archive is at fault, another one may do")
 			assert.Nil(t, res)
 			assert.Empty(t, readTree(t, parent))
+		})
+	}
+}
+
+// An absolute name is unpacked below the destination, the way GNU tar does,
+// and the result says what was taken off the names.
+func TestExtractTree_AbsoluteEntryNames(t *testing.T) {
+	t.Parallel()
+
+	root, dir := treeDestination(t)
+
+	archivePath := filepath.Join(t.TempDir(), "game.zip")
+	buildZip(t, archivePath, map[string]string{
+		"/etc/evil.txt":       "evil",
+		"//maps/de_dust2.bsp": "bsp",
+		"valve/server.cfg":    "hostname",
+	})
+
+	res, err := ExtractTree(context.Background(), openArchive(t, archivePath), "game.zip", root, TreeOptions{})
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"/"}, res.StrippedPrefixes, "one line of output for the archive, as GNU tar has it")
+
+	for name, want := range map[string]string{
+		"etc/evil.txt":      "evil",
+		"maps/de_dust2.bsp": "bsp",
+		"valve/server.cfg":  "hostname",
+	} {
+		content, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name)))
+		require.NoError(t, err, name)
+		assert.Equal(t, want, string(content), name)
+	}
+}
+
+func TestStripAbsolute(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		windows    bool
+		wantRest   string
+		wantPrefix string
+	}{
+		{name: "maps/de_dust2.bsp", wantRest: "maps/de_dust2.bsp"},
+		{name: "/etc/passwd", wantRest: "etc/passwd", wantPrefix: "/"},
+		{name: "///etc/passwd", wantRest: "etc/passwd", wantPrefix: "/"},
+		{name: "/../etc/passwd", wantRest: "../etc/passwd", wantPrefix: "/"},
+		{name: "/", wantRest: "", wantPrefix: "/"},
+		{name: "C:/Windows/win.ini", wantRest: "C:/Windows/win.ini"},
+		{name: "C:/Windows/win.ini", windows: true, wantRest: "Windows/win.ini", wantPrefix: "C:/"},
+		{name: "c:Windows/win.ini", windows: true, wantRest: "Windows/win.ini", wantPrefix: "c:"},
+		{name: "//host/share/game/hlds.exe", windows: true, wantRest: "game/hlds.exe", wantPrefix: "//host/share/"},
+		{name: "//host/share/game/hlds.exe", wantRest: "host/share/game/hlds.exe", wantPrefix: "/"},
+		{name: "//?/C:/game/hlds.exe", windows: true, wantRest: "game/hlds.exe", wantPrefix: "//?/C:/"},
+		{name: "/game/hlds.exe", windows: true, wantRest: "game/hlds.exe", wantPrefix: "/"},
+		{name: "1:/game/hlds.exe", windows: true, wantRest: "1:/game/hlds.exe"},
+	}
+
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%s/windows=%t", tt.name, tt.windows), func(t *testing.T) {
+			t.Parallel()
+
+			rest, prefix := stripAbsolute(tt.name, tt.windows)
+
+			assert.Equal(t, tt.wantRest, rest)
+			assert.Equal(t, tt.wantPrefix, prefix)
 		})
 	}
 }

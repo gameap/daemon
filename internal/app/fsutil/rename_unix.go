@@ -12,15 +12,16 @@ import (
 // renameAcross renames an entry of one root into another. The directory
 // holding each name is opened through its own root, which is where symlinks
 // are followed and checked; renameat then acts on the two directory entries
-// themselves and follows nothing.
+// themselves and follows nothing. Each is opened as a directory, see
+// openDirIn: a FIFO put in its place is refused rather than waited on.
 func renameAcross(srcRoot *os.Root, src string, dstRoot *os.Root, dst string) error {
-	srcDir, err := srcRoot.Open(path.Dir(src))
+	srcDir, err := openDirIn(srcRoot, path.Dir(src))
 	if err != nil {
 		return err
 	}
 	defer srcDir.Close()
 
-	dstDir, err := dstRoot.Open(path.Dir(dst))
+	dstDir, err := openDirIn(dstRoot, path.Dir(dst))
 	if err != nil {
 		return err
 	}

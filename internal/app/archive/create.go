@@ -3,7 +3,6 @@ package archive
 import (
 	"context"
 	"io"
-	"io/fs"
 	"os"
 	"path"
 
@@ -22,6 +21,8 @@ type sourceEntry struct {
 	name string   // entry name inside the archive, relative to base_path
 	info os.FileInfo
 	link string // symlink target, set when the symlink is stored as a symlink
+	// tenant is the one the entry is read for, see fsutil.Confined.Tenant.
+	tenant fsutil.Tenant
 }
 
 func (e sourceEntry) isSymlink() bool {
@@ -49,7 +50,7 @@ func Create(
 
 	// The archive file and the tree it is packed from are placed separately:
 	// they need not belong to the same game server directory.
-	archive, err := confiner.Resolve(p.GetArchivePath(), fsutil.TargetEntry)
+	archive, err := confiner.ResolveChange(p.GetArchivePath(), fsutil.TargetEntry)
 	if err != nil {
 		return nil, err
 	}
@@ -79,72 +80,153 @@ func Create(
 	defer base.Close()
 
 	if parent := path.Dir(archiveRel); parent != "." && parent != "/" {
-		if err := root.MkdirAll(parent, 0o755); err != nil {
-			return nil, errors.Wrapf(err, "failed to create directory %q", parent)
+		if err := fsutil.MkdirAllFor(root, archive.Tenant, parent, 0o755); err != nil {
+			return nil, err
 		}
 	}
 
-	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
-	if p.GetOverwrite() {
-		flags = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
-	}
-
-	archiveFile, err := root.OpenFile(archiveRel, flags, 0o644)
+	archiveName, replaced, err := archiveTarget(root, archiveRel, p)
 	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return nil, errors.Errorf("archive %q already exists and overwrite is disabled", p.GetArchivePath())
-		}
-
-		return nil, errors.Wrap(err, "failed to create archive file")
+		return nil, err
 	}
 
 	acc := newAccumulator(p.GetMaxTotalBytes(), p.GetMaxFiles(), progress)
-
-	createErr := createInto(ctx, confiner, base, archiveFile, p, format, class, acc)
-
-	closeErr := archiveFile.Close()
-	if createErr != nil {
-		// A failed operation must not leave a partial archive behind.
-		_ = root.Remove(archiveRel)
-
-		return nil, createErr
-	}
-	if closeErr != nil {
-		_ = root.Remove(archiveRel)
-
-		return nil, errors.Wrap(closeErr, "failed to close archive file")
-	}
-
-	// Everything past this point still counts as a failed operation, so the
-	// archive is removed rather than left behind with the wrong mode or owner.
-	if p.GetMode() != 0 {
-		if err := root.Chmod(archiveRel, os.FileMode(p.GetMode()).Perm()); err != nil {
-			_ = root.Remove(archiveRel)
-
-			return nil, errors.Wrap(err, "failed to chmod archive file")
-		}
-	}
-
 	owner := ownerOptions(p.GetOwnerUser(), p.GetOwnerUid(), p.GetOwnerGid())
-	if err := osowner.ApplyToPathInRoot(root, archiveRel, owner); err != nil {
-		_ = root.Remove(archiveRel)
 
-		return nil, errors.Wrap(err, "failed to apply archive owner")
-	}
+	var size int64
 
-	info, err := root.Stat(archiveRel)
+	err = writeArchive(root, archiveName, p, replaced, func(archiveFile *os.File) error {
+		if err := createInto(ctx, confiner, base, archiveFile, p, format, class, acc, replaced); err != nil {
+			return err
+		}
+
+		if err := settleArchive(root, archive.Tenant, archiveFile, p, owner, replaced); err != nil {
+			return err
+		}
+
+		info, err := archiveFile.Stat()
+		if err != nil {
+			return errors.Wrap(err, "failed to stat archive file")
+		}
+
+		size = info.Size()
+
+		return nil
+	})
 	if err != nil {
-		_ = root.Remove(archiveRel)
-
-		return nil, errors.Wrap(err, "failed to stat archive file")
+		return nil, err
 	}
 
 	return &Result{
 		FilesProcessed: acc.files,
 		BytesProcessed: acc.bytes,
-		ArchiveSize:    info.Size(),
+		ArchiveSize:    size,
 		Format:         format,
 	}, nil
+}
+
+// settleArchive gives archiveFile, written for tenant, the mode and the owner
+// the request names.
+// They are set through the descriptor: the name of the archive is the
+// tenant's to swap for a hard link to a file of the node. An archive written
+// over keeps the permission bits of replaced, never the setuid and setgid
+// ones, and its owner, see fsutil.KeepOwner, where the request names none, as
+// writing into replaced did.
+func settleArchive(
+	root *os.Root,
+	tenant fsutil.Tenant,
+	archiveFile *os.File,
+	p *pb.CreateArchiveParams,
+	owner osowner.Options,
+	replaced os.FileInfo,
+) error {
+	mode, chmod := os.FileMode(p.GetMode()).Perm(), p.GetMode() != 0
+	if !chmod && replaced != nil {
+		mode, chmod = replaced.Mode().Perm(), true
+	}
+
+	if chmod {
+		if err := archiveFile.Chmod(mode); err != nil {
+			return errors.Wrap(err, "failed to chmod archive file")
+		}
+	}
+
+	if owner.IsZero() && replaced != nil {
+		fsutil.KeepOwner(root, tenant, archiveFile, replaced)
+
+		return nil
+	}
+
+	return errors.WithMessage(osowner.ApplyToFile(archiveFile, owner), "failed to apply archive owner")
+}
+
+// archiveFilePrefix starts the name of an archive written over another file
+// until it is complete, see fsutil.PutFile.
+const archiveFilePrefix = ".gameap-archive-"
+
+// archiveTarget returns the name the archive is written under, and the file it
+// replaces there, if any. A file is replaced only with overwrite, and is
+// reached through the symlinks to it, the way root follows them: opening it
+// for writing did so.
+func archiveTarget(root *os.Root, archiveRel string, p *pb.CreateArchiveParams) (string, os.FileInfo, error) {
+	if !p.GetOverwrite() {
+		return archiveRel, nil, nil
+	}
+
+	name, err := fsutil.ResolveInRoot(root, archiveRel)
+	if err != nil {
+		return "", nil, errors.WithMessagef(err, "failed to place archive %q", p.GetArchivePath())
+	}
+
+	replaced, err := root.Lstat(name)
+
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return name, nil, nil
+	case err != nil:
+		return "", nil, errors.Wrapf(err, "failed to look at archive %q", p.GetArchivePath())
+	case !replaced.Mode().IsRegular():
+		return "", nil, fsutil.NotRegular(p.GetArchivePath(), replaced.Mode())
+	}
+
+	return name, replaced, nil
+}
+
+// writeArchive creates the archive file under name and hands it to write. A
+// file it replaces is not written into: it may be a hard link to a file of
+// the node. The archive is put in its place with fsutil.PutFile then. A new
+// one is created where it is to stay, with no file standing there: a link the
+// sources hold to the archive leads to the archive while it is written, and
+// is left out with it.
+//
+// A failed write leaves no archive behind, and what was replaced as it was.
+func writeArchive(
+	root *os.Root, name string, p *pb.CreateArchiveParams, replaced os.FileInfo, write func(*os.File) error,
+) error {
+	if replaced != nil {
+		return fsutil.PutFile(root, name, archiveFilePrefix, 0o644, write)
+	}
+
+	archiveFile, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) && !p.GetOverwrite() {
+			return errors.Errorf("archive %q already exists and overwrite is disabled", p.GetArchivePath())
+		}
+
+		return errors.Wrap(err, "failed to create archive file")
+	}
+
+	err = write(archiveFile)
+
+	if closeErr := archiveFile.Close(); err == nil && closeErr != nil {
+		err = errors.Wrap(closeErr, "failed to close archive file")
+	}
+
+	if err != nil {
+		_ = root.Remove(name)
+	}
+
+	return err
 }
 
 func createInto(
@@ -156,6 +238,7 @@ func createInto(
 	format pb.ArchiveFormat,
 	class formatClass,
 	acc *accumulator,
+	replaced os.FileInfo,
 ) error {
 	archiveInfo, err := archiveFile.Stat()
 	if err != nil {
@@ -169,6 +252,7 @@ func createInto(
 			follow:     p.GetFollowSymlinks(),
 			maxEntries: acc.maxFiles,
 			archive:    archiveInfo,
+			replaced:   replaced,
 		},
 	}
 	defer walker.close()
@@ -205,6 +289,15 @@ type walkLimits struct {
 	// itself. Comparing identity rather than the path name also covers reaching
 	// it through a symlink, where the path differs.
 	archive os.FileInfo
+	// replaced identifies the file the archive takes the place of once it is
+	// written, if any. Writing into it used to make it the archive.
+	replaced os.FileInfo
+}
+
+// isArchive reports whether info is of the archive being written, or of the
+// file it is to take the place of.
+func (l *walkLimits) isArchive(info os.FileInfo) bool {
+	return os.SameFile(info, l.archive) || (l.replaced != nil && os.SameFile(info, l.replaced))
 }
 
 // sourceWalker expands the request sources (relative to base_path) into a flat
@@ -227,7 +320,23 @@ type sourceWalker struct {
 	limits   *walkLimits
 	entries  []sourceEntry
 	scopes   []*sourceScope
+	// depth is how many directories of the source the walk is in.
+	depth int
+	// listings are the entries of those directories. The walk goes through
+	// them before an entry counts against maxEntries or maxNameBytes, see
+	// fsutil.Listings.
+	listings fsutil.Listings
+	// nameBytes is how long the paths of the entries are in all, see
+	// maxNameBytes.
+	nameBytes int
 }
+
+// maxNameBytes is how long the paths and link targets of the entries of an
+// archive may be in all. Every entry is listed before a byte of the archive
+// is written, by its path, and a tenant makes the paths as long as it likes:
+// 100000 entries in a directory 1000 levels down with names of 255 bytes
+// would take 50 GB. 100000 entries with paths of 300 bytes fit.
+const maxNameBytes = 64 << 20
 
 // sourceScope is a root the sources are read through.
 type sourceScope struct {
@@ -245,6 +354,12 @@ type sourceScope struct {
 	confined bool
 	// owned roots are opened by the walker and closed with it.
 	owned bool
+}
+
+// tenant is the one what is read through scope is read for, see
+// fsutil.Confined.Tenant.
+func (s *sourceScope) tenant() fsutil.Tenant {
+	return s.placed.Tenant
 }
 
 // close releases the roots the entries are read through, so it has to wait
@@ -370,24 +485,34 @@ func (w *sourceWalker) add(e sourceEntry) error {
 		return errors.Errorf("max files limit exceeded (%d)", w.limits.maxEntries)
 	}
 
+	w.nameBytes += len(e.rel) + len(e.name) + len(e.link)
+	if w.nameBytes > maxNameBytes {
+		return errors.Errorf(
+			"the paths of the files to archive are longer than %d MiB in all, at %q",
+			maxNameBytes>>20, fsutil.ShortPath(e.name),
+		)
+	}
+
 	w.entries = append(w.entries, e)
 
 	return nil
 }
 
-// copySource streams one source file into an archive entry writer, capping
-// the read one byte past the remaining byte budget so an oversized payload is
-// reported by the accumulator instead of silently truncated.
-func copySource(root *os.Root, rel string, w io.Writer, bytesLeft int64) (int64, error) {
-	src, err := root.Open(rel)
+// copySource streams the source file of e into an archive entry writer,
+// capping the read one byte past the remaining byte budget so an oversized
+// payload is reported by the accumulator instead of silently truncated.
+func copySource(e sourceEntry, w io.Writer, bytesLeft int64) (int64, error) {
+	// The walk looked at the entry by its name, which the tenant can have put
+	// a FIFO or a hard link to a file of the node under since.
+	src, _, err := fsutil.OpenOwnFile(e.root, e.tenant, e.rel)
 	if err != nil {
-		return 0, errors.Wrapf(err, "failed to open source %q", rel)
+		return 0, errors.WithMessagef(err, "failed to open source %q", e.rel)
 	}
 	defer src.Close()
 
 	n, err := io.Copy(w, io.LimitReader(src, bytesLeft+1))
 	if err != nil {
-		return 0, errors.Wrapf(err, "failed to write %q", rel)
+		return 0, errors.Wrapf(err, "failed to write %q", e.rel)
 	}
 
 	return n, nil
@@ -405,7 +530,7 @@ func (w *sourceWalker) walk(scope *sourceScope, rel, name string, symlinkDepth i
 		return errors.Wrapf(err, "failed to stat source %q", rel)
 	}
 
-	if os.SameFile(info, w.limits.archive) {
+	if w.limits.isArchive(info) {
 		return nil
 	}
 
@@ -422,7 +547,7 @@ func (w *sourceWalker) walk(scope *sourceScope, rel, name string, symlinkDepth i
 
 		// Following the link is what makes it point at a file: a link aimed at
 		// the archive only becomes the archive here, after the resolution.
-		if os.SameFile(info, w.limits.archive) {
+		if w.limits.isArchive(info) {
 			return nil
 		}
 
@@ -445,9 +570,9 @@ func (w *sourceWalker) walk(scope *sourceScope, rel, name string, symlinkDepth i
 			return errors.Wrapf(err, "failed to read symlink %q", rel)
 		}
 
-		return w.add(sourceEntry{root: root, rel: rel, name: name, info: info, link: link})
+		return w.add(sourceEntry{root: root, rel: rel, name: name, info: info, link: link, tenant: scope.tenant()})
 	case info.Mode().IsRegular():
-		return w.add(sourceEntry{root: root, rel: rel, name: name, info: info})
+		return w.add(sourceEntry{root: root, rel: rel, name: name, info: info, tenant: scope.tenant()})
 	default:
 		// Sockets, fifos and device nodes cannot be archived; game-server work
 		// directories legitimately contain unix sockets. Matches fsutil.Copy.
@@ -488,6 +613,13 @@ func (w *sourceWalker) cross(scope *sourceScope, rel string, serverBoundary bool
 }
 
 func (w *sourceWalker) walkDir(scope *sourceScope, rel, name string, info os.FileInfo, symlinkDepth int) error {
+	if fsutil.TooDeep(w.depth, rel, name) {
+		return fsutil.TooDeepError(name, w.depth)
+	}
+
+	w.depth++
+	defer func() { w.depth-- }()
+
 	scope, rel, err := w.enter(scope, rel, info)
 	if err != nil {
 		return err
@@ -498,12 +630,20 @@ func (w *sourceWalker) walkDir(scope *sourceScope, rel, name string, info os.Fil
 	// The "." source contributes its children only; storing "." itself would
 	// produce a useless root entry.
 	if name != "." {
-		if err := w.add(sourceEntry{root: root, rel: rel, name: name, info: info}); err != nil {
+		if err := w.add(sourceEntry{root: root, rel: rel, name: name, info: info, tenant: scope.tenant()}); err != nil {
 			return err
 		}
 	}
 
-	dirEntries, err := fs.ReadDir(root.FS(), rel)
+	// The tenant can have put a FIFO or another directory under the name since
+	// it was looked at: the directory read has to be the one info describes.
+	dirEntries, err := w.listings.Read(root, rel, info)
+	defer w.listings.Release(dirEntries)
+
+	if errors.Is(err, fsutil.ErrTooWide) {
+		return errors.WithMessagef(fsutil.ErrTooWide, "directory %q", fsutil.ShortPath(name))
+	}
+
 	if err != nil {
 		return errors.Wrapf(err, "failed to read directory %q", rel)
 	}

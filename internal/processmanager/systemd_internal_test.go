@@ -674,11 +674,19 @@ type unitStateExecutor struct {
 	onCommand    func(command string)
 	// execResult is the exit code ExecWithWriter reports for every command.
 	execResult int
+	// reloadResult is the exit code of systemctl daemon-reload, and
+	// reloadOutput what it prints.
+	reloadResult int
+	reloadOutput string
 }
 
 func (e *unitStateExecutor) Exec(_ context.Context, command string, _ contracts.ExecutorOptions) ([]byte, int, error) {
 	if !strings.Contains(command, " show ") {
 		e.record(command)
+
+		if strings.HasSuffix(command, " daemon-reload") {
+			return []byte(e.reloadOutput), e.reloadResult, nil
+		}
 
 		return nil, 0, nil
 	}
@@ -736,6 +744,7 @@ func Test_resetStdin(t *testing.T) {
 
 		cfg := makeConfigWithScope("")
 		cfg.WorkPath = workDir
+		cfg.StatePath = t.TempDir()
 
 		pm := NewSystemD(cfg, nil, executor)
 		pm.servicesDir = t.TempDir()

@@ -7,9 +7,12 @@ import (
 	"maps"
 	"os"
 	"path"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/pkg/errors"
 
@@ -30,7 +33,13 @@ const (
 // sink places extracted entries under the destination inside the root,
 // applying the conflict policy, permission rules, ownership and limits.
 type sink struct {
-	root   *os.Root
+	// ctx stops the removal of a tree an entry takes the place of, see
+	// fsutil.RemoveAll.
+	ctx  context.Context
+	root *os.Root
+	// tenant is the one the destination is written for, see
+	// fsutil.Confined.Tenant.
+	tenant fsutil.Tenant
 	dest   string
 	policy pb.ArchiveConflictPolicy
 	// preserveFiles and preserveDirs take the permission bits of file and of
@@ -51,16 +60,44 @@ type sink struct {
 	// to the destination instead of failing the run, and records it.
 	skipUnsafeLinks bool
 	unsafeLinks     []SkippedLink
+	// skipUnfollowed leaves out an entry whose way leads through a symlink of
+	// the destination the root does not follow, instead of failing the run,
+	// and records the link in unfollowed.
+	skipUnfollowed bool
+	unfollowed     []UnfollowedLink
+	// stripAbsolute takes off the front of an absolute entry name what makes
+	// it absolute, the way GNU tar does, instead of refusing it, and records
+	// what it took off in stripped. See stripAbsolute.
+	stripAbsolute bool
+	stripped      []string
+	// windows reads entry names and symlink targets with the path rules of
+	// Windows, the system the archive is unpacked on then. See stripAbsolute
+	// and linkTarget.
+	windows bool
+	// keepTimes gives files and directories the times their entries record.
+	// A file takes them once it is written, a directory once the run is
+	// through, see applyDirTimes: every entry created in it changes its time.
+	// dirTimes holds them by physical path, as dirModes does.
+	keepTimes bool
+	dirTimes  map[string]entryTimes
+	// stored holds what each file the run placed is, by its physical path,
+	// once it is made: a hardlink entry of a tar is a copy of one of them,
+	// see extractTarHardlink.
+	stored map[string]fileKey
 	// keepDirs fails the run where an entry that is not a directory meets a
 	// directory, instead of taking the directory and all below it away.
 	keepDirs bool
 	// applyDestMode gives the destination the mode of the entry the archive has
 	// for it, "./". Without it that entry is passed over.
 	applyDestMode bool
+	// destMode, where set, is told that mode instead of the destination being
+	// given it, see TreeOptions.DestMode.
+	destMode func(perm os.FileMode)
 	// dirModes holds the directories whose owner the archive keeps from writing
-	// into them, and the mode each of them is to end up with. They are noted
-	// by their physical path: an archive can name a directory in more than one
-	// way. See setDirMode and physical.
+	// into them, and the mode each of them is to end up with, and a destination
+	// opened to its owner for the run, see openDest, with the mode it had. They
+	// are noted by their physical path: an archive can name a directory in more
+	// than one way. See setDirMode and physical.
 	dirModes map[string]os.FileMode
 	// undoCreated notes in created, in the order they come, the entries the
 	// run puts where nothing stood, for removeCreated to take away again. They
@@ -70,12 +107,109 @@ type sink struct {
 	// entryDir is the directory physicalEntry was asked about last, and what
 	// it resolved to: the entries of an archive come directory by directory.
 	entryDir entryDir
+
+	// placed is told of every file the run creates, see TreeOptions.Placed.
+	placed func(os.FileInfo)
+
+	// hook is called at the points of a file entry hookPoint names. Tests
+	// change the tree then.
+	hook func(at hookPoint, target string)
 }
+
+// hookPoint is a moment in the placing of a file entry, see sink.hook.
+type hookPoint int
+
+const (
+	// roomMade is when nothing stands under the name of the file any more,
+	// and the file is not created yet.
+	roomMade hookPoint = iota
+	// fileWritten is when the file is written, and not given its mode and its
+	// owner yet.
+	fileWritten
+)
 
 type entryDir struct {
 	known    bool
 	name     string
 	physical string
+}
+
+// entryTimes are the times an entry records. A zero time is one it does not
+// record, and is left as it is.
+type entryTimes struct {
+	access   time.Time
+	modified time.Time
+}
+
+// recordedTimes are the times of an entry that are given to what it creates.
+// A time before 1970 is not, nor is 1970 itself, as go-getter had it: an
+// archive written without times has zeros for them.
+func recordedTimes(access, modified time.Time) entryTimes {
+	var times entryTimes
+
+	if access.Unix() > 0 {
+		times.access = access
+	}
+
+	if modified.Unix() > 0 {
+		times.modified = modified
+	}
+
+	return times
+}
+
+func (t entryTimes) zero() bool {
+	return t.access.IsZero() && t.modified.IsZero()
+}
+
+// unfollowedLinkError tells of a symlink of the destination the root does not
+// follow, standing where an entry needs a directory: it leads out of the
+// destination, or nowhere.
+type unfollowedLinkError struct {
+	link string
+	err  error
+}
+
+func (e *unfollowedLinkError) Error() string {
+	return strconv.Quote(e.link) + " is a symlink that is not followed inside the destination: " + e.err.Error()
+}
+
+func (e *unfollowedLinkError) Unwrap() error {
+	return e.err
+}
+
+// sourceError marks an error of the archive itself, see IsSourceError.
+type sourceError struct {
+	error
+}
+
+func (e sourceError) Unwrap() error {
+	return e.error
+}
+
+func (e sourceError) Cause() error {
+	return e.error
+}
+
+// IsSourceError reports whether err, returned by ExtractTree, comes from the
+// archive rather than from the tree it is unpacked into: the format of the
+// archive is not known, it cannot be read, or it has entries that cannot be
+// placed inside the destination. Another archive may well do where this one
+// does not. Any other error comes from the destination, which another archive
+// meets as well.
+func IsSourceError(err error) bool {
+	var source sourceError
+
+	return errors.As(err, &source)
+}
+
+// fromSource marks err as an error of the archive itself.
+func fromSource(err error) error {
+	if err == nil {
+		return nil
+	}
+
+	return sourceError{err}
 }
 
 // createdLink records a symlink this run put on disk so its target can be
@@ -95,20 +229,98 @@ type createdLink struct {
 // to the root (dest-prefixed). ok=false means the entry is a "." artifact and
 // should be skipped silently. Absolute names and names escaping the
 // destination through ".." are rejected (zip-slip); os.Root remains the hard
-// boundary against symlink escapes below.
+// boundary against symlink escapes below. With stripAbsolute, an absolute name
+// is made relative first, and refused only when it escapes all the same.
+//
+// A name more than fsutil.MaxTreeDepth levels down, or longer than
+// fsutil.MaxTreePath, is refused as well: the directories on the way to an
+// entry are looked up and created one at a time, each by its path from the
+// root, and an entry 4000 levels down took 35 s.
 func (s *sink) safeEntryName(name string) (target string, ok bool, err error) {
 	// Windows-produced archives may use backslashes as separators; normalize
 	// so ".." segments hidden behind them are caught too.
-	clean := path.Clean(strings.ReplaceAll(name, `\`, "/"))
+	clean := strings.ReplaceAll(name, `\`, "/")
+
+	// Before the name is cleaned: "/../x" cleans to "/x", and stripped of its
+	// slash would no longer show that it leaves the destination.
+	if s.stripAbsolute {
+		var prefix string
+
+		clean, prefix = stripAbsolute(clean, s.windows)
+		if prefix != "" && !slices.Contains(s.stripped, prefix) {
+			s.stripped = append(s.stripped, prefix)
+		}
+	}
+
+	clean = path.Clean(clean)
 	if clean == "." {
 		return "", false, nil
 	}
 
 	if path.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, "../") {
-		return "", false, errors.Errorf("archive entry %q escapes the destination", name)
+		return "", false, fromSource(errors.Errorf("archive entry %q escapes the destination", name))
+	}
+
+	if strings.Count(clean, "/") >= fsutil.MaxTreeDepth {
+		return "", false, fromSource(errors.Errorf(
+			"archive entry %q is nested more than %d levels deep", fsutil.ShortPath(clean), fsutil.MaxTreeDepth,
+		))
+	}
+
+	if len(clean) > fsutil.MaxTreePath {
+		return "", false, fromSource(errors.Errorf(
+			"archive entry %q has a path longer than %d bytes", fsutil.ShortPath(clean), fsutil.MaxTreePath,
+		))
 	}
 
 	return path.Join(s.dest, clean), true, nil
+}
+
+// stripAbsolute takes off the front of name, with slashes for separators, what
+// makes it absolute, and returns the rest along with what it took off: the
+// leading slashes, and on Windows a volume name before them, a drive letter or
+// the host and share of a UNC path. GNU tar unpacks such a name below the
+// directory it unpacks into, and so do the tools that wrote archives for the
+// daemon before.
+func stripAbsolute(name string, windows bool) (rest, prefix string) {
+	rest = name
+
+	if windows {
+		volume := windowsVolume(rest)
+		rest, prefix = rest[len(volume):], volume
+	}
+
+	if trimmed := strings.TrimLeft(rest, "/"); trimmed != rest {
+		rest, prefix = trimmed, prefix+"/"
+	}
+
+	return rest, prefix
+}
+
+// windowsVolume returns the volume name a Windows path, with slashes for
+// separators, starts with: "C:" for a drive letter, "//host/share" for a UNC
+// path, "//?/C:" for a device path.
+func windowsVolume(name string) string {
+	if len(name) >= 2 && name[1] == ':' && ('a' <= name[0]|0x20 && name[0]|0x20 <= 'z') {
+		return name[:2]
+	}
+
+	if !strings.HasPrefix(name, "//") {
+		return ""
+	}
+
+	host, rest, found := strings.Cut(name[2:], "/")
+	if host == "" {
+		return ""
+	}
+
+	if !found {
+		return name
+	}
+
+	share, _, _ := strings.Cut(rest, "/")
+
+	return name[:2+len(host)+1+len(share)]
 }
 
 func (s *sink) resolveConflict(target string, isDir bool) (skip, existed bool, err error) {
@@ -153,8 +365,10 @@ func (s *sink) resolveConflict(target string, isDir bool) (skip, existed bool, e
 
 			removed := s.physical(target)
 
-			if err := s.root.RemoveAll(target); err != nil {
-				return false, true, errors.Wrapf(err, "failed to remove %q", target)
+			// The tree is the tenant's, as deep and as wide as the tenant made
+			// it: see fsutil.RemoveAll.
+			if err := fsutil.RemoveAll(s.ctx, s.root, target); err != nil {
+				return false, true, errors.WithMessagef(err, "failed to remove %q", target)
 			}
 
 			// The directories below went with it, and so do the modes noted
@@ -180,7 +394,7 @@ func (s *sink) resolveConflict(target string, isDir bool) (skip, existed bool, e
 func (s *sink) linkedDir(target string) error {
 	info, err := s.root.Stat(target)
 	if err != nil {
-		return errors.Wrapf(err, "%q is a symlink that is not followed inside the destination", target)
+		return &unfollowedLinkError{link: target, err: err}
 	}
 
 	if !info.IsDir() {
@@ -216,6 +430,41 @@ func (s *sink) linkOnTheWay(dir string) error {
 	return nil
 }
 
+// leaveOut reports whether err tells of a symlink of the destination the run
+// does not unpack through, and notes the entry as left out for it then.
+func (s *sink) leaveOut(err error) bool {
+	if !s.skipUnfollowed {
+		return false
+	}
+
+	var unfollowed *unfollowedLinkError
+	if !errors.As(err, &unfollowed) {
+		return false
+	}
+
+	for i := range s.unfollowed {
+		if s.unfollowed[i].Link == unfollowed.link {
+			s.unfollowed[i].Entries++
+
+			return true
+		}
+	}
+
+	target, readErr := s.root.Readlink(unfollowed.link)
+	if readErr != nil {
+		target = "?"
+	}
+
+	s.unfollowed = append(s.unfollowed, UnfollowedLink{
+		Link:    unfollowed.link,
+		Target:  target,
+		Entries: 1,
+		Reason:  unfollowed.err.Error(),
+	})
+
+	return true
+}
+
 func (s *sink) filePerm(archiveMode os.FileMode) os.FileMode {
 	if s.mode != 0 {
 		return s.mode
@@ -235,18 +484,22 @@ func (s *sink) dirPerm(archiveMode os.FileMode) os.FileMode {
 	return defaultDirPerm
 }
 
-func (s *sink) putDir(name string, archiveMode os.FileMode) error {
+func (s *sink) putDir(name string, archiveMode os.FileMode, times entryTimes) error {
+	err := s.placeDir(name, archiveMode, times)
+	if s.leaveOut(err) {
+		return nil
+	}
+
+	return err
+}
+
+func (s *sink) placeDir(name string, archiveMode os.FileMode, times entryTimes) error {
 	target, ok, err := s.safeEntryName(name)
 	if err != nil {
 		return err
 	}
 	if !ok {
-		// An entry without permission bits records none, here as in dirPerm.
-		if s.applyDestMode && s.preserveDirs && archiveMode.Perm() != 0 {
-			return s.setDirMode(s.dest, archiveMode.Perm())
-		}
-
-		return nil
+		return s.placeDest(archiveMode, times)
 	}
 
 	// Looked at before the conflict is resolved: a directory that replaces a
@@ -261,6 +514,24 @@ func (s *sink) putDir(name string, archiveMode os.FileMode) error {
 		s.skipped = append(s.skipped, name)
 
 		return nil
+	}
+
+	// A symlink of the tree, or one the archive made, may lead to the
+	// destination itself: the entry is then one for the destination, and the
+	// mode it has is told as the one of "./" is.
+	if existed && s.destMode != nil {
+		dest, err := s.isDest(target)
+		if err != nil {
+			return err
+		}
+
+		if dest {
+			if err := s.placeDest(archiveMode, times); err != nil {
+				return err
+			}
+
+			return s.acc.addEntry(name, 0)
+		}
 	}
 
 	perm := s.dirPerm(archiveMode)
@@ -288,7 +559,118 @@ func (s *sink) putDir(name string, archiveMode os.FileMode) error {
 		return errors.Wrapf(err, "failed to apply owner to %q", target)
 	}
 
+	s.noteDirTimes(target, times)
+
 	return s.acc.addEntry(name, 0)
+}
+
+// placeDest deals with an entry an archive has for the destination itself:
+// "./", or the name of a directory that is the destination, see isDest. The
+// destination takes the times of the entry and, without destMode, its mode.
+// With destMode the mode is told instead, see openDest. The owner is not given
+// either way: the destination is the caller's to hand over.
+func (s *sink) placeDest(archiveMode os.FileMode, times entryTimes) error {
+	if !s.applyDestMode {
+		return nil
+	}
+
+	s.noteDirTimes(s.dest, times)
+
+	// An entry without permission bits records none, here as in dirPerm.
+	if !s.preserveDirs || archiveMode.Perm() == 0 {
+		return nil
+	}
+
+	if s.destMode == nil {
+		return s.setDirMode(s.dest, archiveMode.Perm())
+	}
+
+	s.destMode(archiveMode.Perm())
+
+	return s.openDest()
+}
+
+// isDest reports whether the directory at target is the destination itself,
+// the same device and inode: whatever names lead to it, the entry is one for
+// the destination then.
+func (s *sink) isDest(target string) (bool, error) {
+	dest, err := s.root.Stat(s.dest)
+	if err != nil {
+		return false, errors.Wrapf(err, "failed to stat directory %q", s.dest)
+	}
+
+	info, err := s.root.Stat(target)
+	if err != nil {
+		return false, errors.Wrapf(err, "failed to stat directory %q", target)
+	}
+
+	return os.SameFile(dest, info), nil
+}
+
+// openDest opens the destination to its owner for the rest of the run where
+// the tar lists it and its mode is told rather than given, see
+// TreeOptions.DestMode. A destination its owner may not write into, as one an
+// earlier tar listed with 0555, is given its mode with the access of its owner
+// added, nothing for anyone else, and is held to its mode as setDirMode holds
+// a directory: it takes it back once the run is through, whether the run goes
+// through or not. A daemon that is not root could not unpack the entries after
+// this one into it otherwise.
+//
+// A destination open to its owner already, as one locked to root with 0700,
+// is left as it is.
+func (s *sink) openDest() error {
+	info, err := s.root.Stat(s.dest)
+	if err != nil {
+		return errors.Wrapf(err, "failed to stat directory %q", s.dest)
+	}
+
+	mode := info.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+	if mode&ownerDirAccess == ownerDirAccess {
+		return nil
+	}
+
+	return s.setDirMode(s.dest, mode)
+}
+
+// noteDirTimes notes the times the entry of the directory at target records,
+// for applyDirTimes.
+func (s *sink) noteDirTimes(target string, times entryTimes) {
+	if !s.keepTimes || times.zero() {
+		return
+	}
+
+	if s.dirTimes == nil {
+		s.dirTimes = make(map[string]entryTimes)
+	}
+
+	s.dirTimes[s.physical(target)] = times
+}
+
+// applyDirTimes gives the directories the times their entries record, the
+// deepest first, once nothing is written into them any more. What stands
+// where a directory was noted is given them only while it is a directory, and
+// through a descriptor of its own, see setDirTimes: a symlink is never
+// touched, nor a file a symlink put there since leads to.
+func (s *sink) applyDirTimes() error {
+	dirs := slices.SortedFunc(maps.Keys(s.dirTimes), func(a, b string) int {
+		return cmp.Or(cmp.Compare(dirDepth(b), dirDepth(a)), cmp.Compare(a, b))
+	})
+
+	for _, dir := range dirs {
+		held, err := s.heldDir(dir)
+		if err != nil {
+			return err
+		}
+		if !held {
+			continue
+		}
+
+		if err := setDirTimes(s.root, dir, s.dirTimes[dir]); err != nil {
+			return errors.Wrapf(err, "failed to set the times of directory %q", dir)
+		}
+	}
+
+	return nil
 }
 
 // setDirMode gives the directory at target the mode perm.
@@ -313,7 +695,7 @@ func (s *sink) setDirMode(target string, perm os.FileMode) error {
 		delete(s.dirModes, dir)
 	}
 
-	if err := s.root.Chmod(target, perm|ownerDirAccess); err != nil {
+	if err := chmodDir(s.root, target, perm|ownerDirAccess); err != nil {
 		return errors.Wrapf(err, "failed to chmod directory %q", target)
 	}
 
@@ -391,7 +773,7 @@ func (s *sink) applyDirModes() error {
 			continue
 		}
 
-		if err := s.root.Chmod(dir, s.dirModes[dir]); err != nil && firstErr == nil {
+		if err := chmodDir(s.root, dir, s.dirModes[dir]); err != nil && firstErr == nil {
 			firstErr = errors.Wrapf(err, "failed to chmod directory %q", dir)
 		}
 	}
@@ -409,7 +791,7 @@ func (s *sink) openDirModes() {
 
 	for _, dir := range dirs {
 		if held, _ := s.heldDir(dir); held {
-			_ = s.root.Chmod(dir, s.dirModes[dir]|ownerDirAccess)
+			_ = chmodDir(s.root, dir, s.dirModes[dir]|ownerDirAccess)
 		}
 	}
 }
@@ -435,12 +817,19 @@ func (s *sink) heldDir(dir string) (bool, error) {
 	}
 }
 
-// forgetDirModes drops the modes held back for the directory with the physical
-// path dir and for the ones below it, which have been taken away.
+// forgetDirModes drops the modes held back, and the times noted, for the
+// directory with the physical path dir and for the ones below it, which have
+// been taken away.
 func (s *sink) forgetDirModes(dir string) {
 	for held := range s.dirModes {
 		if below(dir, held) {
 			delete(s.dirModes, held)
+		}
+	}
+
+	for noted := range s.dirTimes {
+		if below(dir, noted) {
+			delete(s.dirTimes, noted)
 		}
 	}
 }
@@ -455,7 +844,24 @@ func dirDepth(target string) int {
 	return strings.Count(target, "/") + 1
 }
 
-func (s *sink) putFile(name string, archiveMode os.FileMode, r io.Reader) error {
+func (s *sink) putFile(name string, archiveMode os.FileMode, times entryTimes, r io.Reader) error {
+	err := s.placeFile(name, archiveMode, times, r)
+	if s.leaveOut(err) {
+		return skipEntry(r)
+	}
+
+	return err
+}
+
+// skipEntry consumes what is left of the body of an entry that is not placed:
+// a sequential reader has to get past it to the next one.
+func skipEntry(r io.Reader) error {
+	_, err := io.Copy(io.Discard, r)
+
+	return fromSource(errors.Wrap(err, "failed to skip archive entry"))
+}
+
+func (s *sink) placeFile(name string, archiveMode os.FileMode, times entryTimes, r io.Reader) error {
 	target, ok, err := s.safeEntryName(name)
 	if err != nil {
 		return err
@@ -463,9 +869,7 @@ func (s *sink) putFile(name string, archiveMode os.FileMode, r io.Reader) error 
 	if !ok {
 		// A "." entry still has to be consumed by sequential readers; the
 		// caller passes the reader and drains it here.
-		_, err := io.Copy(io.Discard, r)
-
-		return errors.Wrap(err, "failed to skip archive entry")
+		return skipEntry(r)
 	}
 
 	fresh := s.undoCreated && s.absent(target)
@@ -476,9 +880,8 @@ func (s *sink) putFile(name string, archiveMode os.FileMode, r io.Reader) error 
 	}
 	if skip {
 		s.skipped = append(s.skipped, name)
-		_, err := io.Copy(io.Discard, r)
 
-		return errors.Wrap(err, "failed to skip archive entry")
+		return skipEntry(r)
 	}
 
 	perm := s.filePerm(archiveMode)
@@ -487,8 +890,19 @@ func (s *sink) putFile(name string, archiveMode os.FileMode, r io.Reader) error 
 		return err
 	}
 
-	out, err := s.root.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if s.hook != nil {
+		s.hook(roomMade, target)
+	}
+
+	// The file is created anew where resolveConflict has made room: whatever
+	// turns up under its name meanwhile is not written into. That may be a
+	// hard link to a file of the node, or a FIFO that would hold the run up.
+	out, err := s.root.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return errors.Wrapf(err, "failed to create file %q, something was put under its name meanwhile", target)
+		}
+
 		return errors.Wrapf(err, "failed to create file %q", target)
 	}
 
@@ -496,11 +910,30 @@ func (s *sink) putFile(name string, archiveMode os.FileMode, r io.Reader) error 
 		s.created = append(s.created, s.physicalEntry(target))
 	}
 
-	n, copyErr := io.Copy(out, io.LimitReader(r, s.acc.bytesLeft()+1))
+	body := &entryReader{r: r}
+	n, copyErr := io.Copy(out, io.LimitReader(body, s.acc.bytesLeft()+1))
+
+	if s.hook != nil {
+		s.hook(fileWritten, target)
+	}
+
+	// The mode, the owner and the times are given through the file itself: its
+	// name is the tenant's to put something else under by now. OpenFile
+	// applies umask; chmod for the exact requested permissions. Nothing is
+	// written into the file once it has its times.
+	var settleErr error
+	if copyErr == nil {
+		settleErr = s.settleFile(out, target, perm, times)
+	}
+
 	closeErr := out.Close()
 
 	if copyErr != nil {
 		_ = s.root.Remove(target)
+
+		if body.err != nil {
+			return fromSource(errors.Wrapf(copyErr, "failed to read archive entry %q", name))
+		}
 
 		return errors.Wrapf(copyErr, "failed to write file %q", target)
 	}
@@ -516,13 +949,59 @@ func (s *sink) putFile(name string, archiveMode os.FileMode, r io.Reader) error 
 		return err
 	}
 
-	// OpenFile applies umask; chmod for the exact requested permissions.
-	if err := s.root.Chmod(target, perm); err != nil {
+	return settleErr
+}
+
+// entryReader is the body of an entry, keeping the error reading it failed
+// with: a copy that fails is the fault of the archive or of the destination,
+// and only the reader can tell which.
+type entryReader struct {
+	r   io.Reader
+	err error
+}
+
+func (e *entryReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		e.err = err
+	}
+
+	return n, err
+}
+
+// settleFile gives the file at hand, written at target, its mode, its owner and
+// the times of its entry, and notes what it is for the hardlink entries of a
+// tar that copy it, see stored.
+func (s *sink) settleFile(out *os.File, target string, perm os.FileMode, times entryTimes) error {
+	if err := out.Chmod(perm); err != nil {
 		return errors.Wrapf(err, "failed to chmod file %q", target)
 	}
 
-	if err := osowner.ApplyToPathInRoot(s.root, target, s.owner); err != nil {
-		return errors.Wrapf(err, "failed to apply owner to %q", target)
+	if err := osowner.ApplyToFile(out, s.owner); err != nil {
+		return errors.WithMessagef(err, "failed to apply owner to %q", target)
+	}
+
+	if s.keepTimes && !times.zero() {
+		if err := fsutil.SetFileTimes(out, times.access, times.modified); err != nil {
+			return errors.WithMessagef(err, "failed to set the times of file %q", target)
+		}
+	}
+
+	if s.stored == nil && s.placed == nil {
+		return nil
+	}
+
+	info, err := out.Stat()
+	if err != nil {
+		return errors.Wrapf(err, "failed to stat file %q", target)
+	}
+
+	if s.placed != nil {
+		s.placed(info)
+	}
+
+	if key, ok := keyOf(info); ok && s.stored != nil {
+		s.stored[s.physicalEntry(target)] = key
 	}
 
 	return nil
@@ -541,17 +1020,23 @@ func (s *sink) withinDest(resolved string) bool {
 	return resolved == s.dest || strings.HasPrefix(resolved, s.dest+"/")
 }
 
-// resolveLinkTarget resolves linkTarget the way the kernel would: relative to
-// the directory holding the link, expanding any path component that is itself
-// a symlink already present under the root.
+// resolveLinkTarget resolves linkTarget, with slashes for separators, the way
+// the system would: relative to the directory holding the link, expanding any
+// path component that is itself a symlink already present under the root.
 //
-// Resolving lexically is not enough. An archive can first store dst/a/b/l with
-// target "../..", which cleans to dst and is accepted, and then store dst/esc
-// with target "a/b/l/../../../x". That cleans to dst/x — apparently inside the
-// destination — while the kernel walks it to three levels above the work
-// directory, leaving an escaping symlink on disk for whatever reads that tree
-// without os.Root.
+// Resolving lexically is not enough on Unix. An archive can first store
+// dst/a/b/l with target "../..", which cleans to dst and is accepted, and then
+// store dst/esc with target "a/b/l/../../../x". That cleans to dst/x —
+// apparently inside the destination — while the kernel walks it to three levels
+// above the work directory, leaving an escaping symlink on disk for whatever
+// reads that tree without os.Root.
+//
+// On Windows it is the lexical path that counts, see resolveOnWindows.
 func (s *sink) resolveLinkTarget(linkDir, linkTarget string) (string, error) {
+	if s.windows {
+		return s.resolveOnWindows(linkDir, linkTarget)
+	}
+
 	cur := linkDir
 	pending := strings.Split(linkTarget, "/")
 	hops := 0
@@ -593,12 +1078,9 @@ func (s *sink) resolveLinkTarget(linkDir, linkTarget string) (string, error) {
 			return "", errors.New("symlink target crosses too many links")
 		}
 
-		nested, linkErr := s.root.Readlink(next)
-		if linkErr != nil {
-			return "", errors.Wrapf(linkErr, "failed to read symlink %q", next)
-		}
-		if path.IsAbs(nested) {
-			return "", errors.New("symlink target crosses an absolute symlink")
+		nested, err := s.crossedLinkTarget(next)
+		if err != nil {
+			return "", err
 		}
 
 		// The kernel replaces the link with its target resolved from the
@@ -608,6 +1090,132 @@ func (s *sink) resolveLinkTarget(linkDir, linkTarget string) (string, error) {
 	}
 
 	return cur, nil
+}
+
+// resolveOnWindows is resolveLinkTarget by the path rules of Windows.
+//
+// Windows cleans a path lexically before it follows the links on it, and does
+// so again with the target of every link it meets: the target takes the place
+// of the link in the path, and the ".." in it, as in the rest of the path, take
+// off the name before them as written. "l\..\..\x" is "..\x" whatever l leads
+// to, and os.Root resolves names the same way there. Resolved the way Unix
+// does, that target would seem to stay inside when l leads deep enough.
+func (s *sink) resolveOnWindows(linkDir, linkTarget string) (string, error) {
+	joined := path.Join(linkDir, linkTarget)
+	hops := 0
+
+walk:
+	for {
+		if joined == ".." || strings.HasPrefix(joined, "../") {
+			return "", errors.New("symlink target escapes the destination")
+		}
+
+		parts := strings.Split(joined, "/")
+		cur := "."
+
+		for i, part := range parts {
+			next := path.Join(cur, part)
+
+			info, statErr := s.root.Lstat(next)
+			if statErr != nil || info.Mode()&os.ModeSymlink == 0 {
+				cur = next
+
+				continue
+			}
+
+			hops++
+			if hops > maxSymlinkResolveHops {
+				return "", errors.New("symlink target crosses too many links")
+			}
+
+			nested, err := s.crossedLinkTarget(next)
+			if err != nil {
+				return "", err
+			}
+
+			joined = path.Join(append([]string{cur, nested}, parts[i+1:]...)...)
+
+			continue walk
+		}
+
+		return cur, nil
+	}
+}
+
+// crossedLinkTarget reads the target of the symlink name a target resolved
+// through crosses, as linkTarget reads the one of an entry. A link that leads
+// elsewhere than to a place relative to the directory holding it is not
+// followed: where it leads is none of the destination.
+func (s *sink) crossedLinkTarget(name string) (string, error) {
+	nested, err := s.root.Readlink(name)
+	if err != nil {
+		return "", errors.Wrapf(err, "failed to read symlink %q", name)
+	}
+
+	nested, unplaced := s.linkTarget(nested)
+	if unplaced != nil {
+		return "", errors.New(unplaced.crossed)
+	}
+
+	return nested, nil
+}
+
+// unplacedTarget is a kind of symlink target that leads elsewhere than to a
+// place relative to the directory holding the link, see linkTarget.
+type unplacedTarget struct {
+	own     string // why the target of an entry is refused
+	crossed string // why a target is refused that crosses a link with it
+}
+
+var (
+	absoluteTarget = &unplacedTarget{
+		own:     "absolute symlink target",
+		crossed: "symlink target crosses an absolute symlink",
+	}
+	volumeTarget = &unplacedTarget{
+		own:     "symlink target names a volume",
+		crossed: "symlink target crosses a symlink to a volume",
+	}
+	streamTarget = &unplacedTarget{
+		own:     "symlink target names a file stream",
+		crossed: "symlink target crosses a symlink to a file stream",
+	}
+)
+
+// linkTarget reads target, the target of a symlink, by the path rules of the
+// system the archive is unpacked on, and returns it with slashes for
+// separators. A target that does not lead to a place relative to the directory
+// holding the link is refused, and what kind it is returned.
+//
+// On Unix that is an absolute one; "\" is a character of a name there, and
+// "..\x" one name. Windows takes "\" for a separator, as safeEntryName does
+// with entry names, and has more ways to name a place of its own: a volume
+// name, a drive letter also before a relative path ("C:x" is relative to the
+// current directory of drive C), the host and share of a UNC path, a device
+// path ("\\?\", "\\.\"); a leading separator, which starts at the root of the
+// drive; and a colon in a name, which names a stream of a file, or a drive.
+// None of these is found inside the destination, so any is refused.
+func (s *sink) linkTarget(target string) (string, *unplacedTarget) {
+	if !s.windows {
+		if path.IsAbs(target) {
+			return "", absoluteTarget
+		}
+
+		return target, nil
+	}
+
+	normalized := strings.ReplaceAll(target, `\`, "/")
+
+	switch {
+	case windowsVolume(normalized) != "":
+		return "", volumeTarget
+	case strings.HasPrefix(normalized, "/"):
+		return "", absoluteTarget
+	case strings.Contains(normalized, ":"):
+		return "", streamTarget
+	}
+
+	return normalized, nil
 }
 
 // checkLinkTarget reports whether the symlink stored at linkPath with the given
@@ -620,8 +1228,9 @@ func (s *sink) resolveLinkTarget(linkDir, linkTarget string) (string, error) {
 // s instead of below it, which turns a target the lexical path says is inside
 // the destination into one that leaves it.
 func (s *sink) checkLinkTarget(linkPath, linkTarget string) error {
-	if path.IsAbs(linkTarget) {
-		return errors.New("absolute symlink target")
+	target, unplaced := s.linkTarget(linkTarget)
+	if unplaced != nil {
+		return errors.New(unplaced.own)
 	}
 
 	linkDir, err := s.resolveLinkTarget(".", path.Dir(linkPath))
@@ -629,7 +1238,7 @@ func (s *sink) checkLinkTarget(linkPath, linkTarget string) error {
 		return err
 	}
 
-	resolved, err := s.resolveLinkTarget(linkDir, linkTarget)
+	resolved, err := s.resolveLinkTarget(linkDir, target)
 	if err != nil {
 		return err
 	}
@@ -662,7 +1271,7 @@ func (s *sink) revalidateLinks() error {
 		if err := s.checkLinkTarget(l.path, l.target); err != nil {
 			s.removeCreatedLinks()
 
-			return errors.Wrapf(err, "symlink %q", l.name)
+			return fromSource(errors.Wrapf(err, "symlink %q", l.name))
 		}
 	}
 
@@ -688,6 +1297,15 @@ func (s *sink) linkStays(l createdLink) bool {
 }
 
 func (s *sink) putSymlink(name, linkTarget string) error {
+	err := s.placeSymlink(name, linkTarget)
+	if s.leaveOut(err) {
+		return nil
+	}
+
+	return err
+}
+
+func (s *sink) placeSymlink(name, linkTarget string) error {
 	target, ok, err := s.safeEntryName(name)
 	if err != nil {
 		return err
@@ -703,7 +1321,7 @@ func (s *sink) putSymlink(name, linkTarget string) error {
 			return nil
 		}
 
-		return errors.Wrapf(err, "archive entry %q", name)
+		return fromSource(errors.Wrapf(err, "archive entry %q", name))
 	}
 
 	fresh := s.undoCreated && s.absent(target)
@@ -764,8 +1382,22 @@ func (s *sink) ensureParent(target string) error {
 func (s *sink) mkdirAll(dir string, perm os.FileMode, undo bool) error {
 	created, err := mkdirAllOwned(s.root, dir, perm, s.owner)
 	if undo {
-		for _, segment := range created {
-			s.created = append(s.created, s.physical(segment))
+		// Each directory created lies in the one created before it, and is
+		// resolved from there rather than from the root again: resolved from
+		// the root, an entry 1023 levels down whose directories the archive
+		// does not list took 215 s.
+		var physical string
+
+		for i, segment := range created {
+			if i == 0 {
+				physical = s.physical(segment)
+			} else if resolved, resolveErr := s.resolveLinkTarget(physical, path.Base(segment)); resolveErr == nil {
+				physical = resolved
+			} else {
+				physical = segment
+			}
+
+			s.created = append(s.created, physical)
 		}
 	}
 
@@ -808,7 +1440,7 @@ func mkdirAllOwned(root *os.Root, rel string, perm os.FileMode, owner osowner.Op
 
 		created = append(created, segment)
 
-		if err := root.Chmod(segment, perm); err != nil {
+		if err := chmodDir(root, segment, perm); err != nil {
 			return created, errors.Wrapf(err, "failed to chmod directory %q", segment)
 		}
 
@@ -876,7 +1508,7 @@ func Extract(
 
 	archiveRel := archive.Rel
 
-	dest, err := confiner.Resolve(p.GetDestination(), fsutil.TargetTree)
+	dest, err := confiner.ResolveChange(p.GetDestination(), fsutil.TargetTree)
 	if err != nil {
 		return nil, err
 	}
@@ -888,16 +1520,13 @@ func Extract(
 		return nil, err
 	}
 
-	archiveFile, err := archive.Root.Open(archiveRel)
+	// The archive is read for the tenant, who may have named a FIFO or a hard
+	// link to an archive of the node.
+	archiveFile, archiveInfo, err := fsutil.OpenOwnFile(archive.Root, archive.Tenant, archiveRel)
 	if err != nil {
-		return nil, errors.Wrapf(err, "failed to open archive %q", p.GetArchivePath())
+		return nil, errors.WithMessagef(err, "failed to open archive %q", p.GetArchivePath())
 	}
 	defer archiveFile.Close()
-
-	archiveInfo, err := archiveFile.Stat()
-	if err != nil {
-		return nil, errors.Wrapf(err, "failed to stat archive %q", p.GetArchivePath())
-	}
 
 	// The proto lets the request leave the format unset and expects the daemon
 	// to work it out from the content or the file name.
@@ -914,7 +1543,9 @@ func Extract(
 	}
 
 	s := &sink{
+		ctx:           ctx,
 		root:          root,
+		tenant:        dest.Tenant,
 		dest:          destRel,
 		policy:        p.GetConflictPolicy(),
 		preserveFiles: p.GetPreservePermissions(),
@@ -922,6 +1553,7 @@ func Extract(
 		mode:          os.FileMode(p.GetMode()).Perm(),
 		owner:         ownerOptions(p.GetOwnerUser(), p.GetOwnerUid(), p.GetOwnerGid()),
 		acc:           newAccumulator(p.GetMaxTotalBytes(), p.GetMaxFiles(), progress),
+		windows:       runtime.GOOS == "windows",
 	}
 
 	extractErr := extractEntries(ctx, archiveFile, archiveRel, class, format, s)

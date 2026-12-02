@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 
+	"github.com/gameap/daemon/test/functional"
 	"github.com/gameap/daemon/test/functional/serverscommand"
 
 	"github.com/gameap/daemon/internal/app/domain"
@@ -61,19 +62,11 @@ func (suite *Suite) TestStartInvalidCommand() {
 	err := cmd.Execute(context.Background(), server)
 
 	suite.Require().NotNil(err)
-	if runtime.GOOS == "windows" {
-		suite.Assert().Contains(
-			err.Error(),
-			"executable file not found: exec: \"./invalid_command.sh\": "+
-				"file does not exist",
-		)
-	} else {
-		suite.Assert().Contains(
-			err.Error(),
-			"executable file not found: exec: \"./invalid_command.sh\": "+
-				"stat ./invalid_command.sh: no such file or directory",
-		)
-	}
+	suite.Assert().ErrorIs(err, os.ErrNotExist)
+	suite.Assert().Contains(err.Error(), "executable file not found: exec: \"./invalid_command.sh\": ")
+	// The program is looked for in the server directory only, never relative to
+	// the directory the daemon runs in.
+	suite.Assert().Contains(err.Error(), filepath.Join(suite.WorkPath, "server", "invalid_command.sh"))
 	suite.Assert().True(cmd.IsComplete())
 	suite.Assert().Equal(1, cmd.Result())
 }
@@ -101,6 +94,7 @@ func (suite *Suite) TestStartInWorkDir() {
 	subDir := filepath.Join(suite.WorkPath, "server", "sub")
 	suite.Require().NoError(os.MkdirAll(subDir, 0o755))
 	suite.Require().NoError(fsutil.Copy("../../../servers/scripts", subDir, fsutil.CopyOptions{}))
+	functional.GiveServerDirToServerUser(suite.T(), suite.WorkPath, subDir)
 	server := suite.GivenServerWithVars(
 		serverscommand.CommandScript+" start",
 		serverscommand.CommandScript+" stop",

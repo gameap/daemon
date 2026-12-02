@@ -8,6 +8,8 @@ import (
 )
 
 func (suite *Suite) TestStartSuccess() {
+	suite.givenServerDirOfItsUser()
+
 	server := suite.GivenServerWithStartCommand(MakeFileWithContentsScript)
 	task := suite.GivenGDTaskWithIDForServer(1, server)
 
@@ -27,6 +29,8 @@ func (suite *Suite) TestStartSuccess() {
 }
 
 func (suite *Suite) TestStartScriptReturnFailError() {
+	suite.givenServerDirOfItsUser()
+
 	server := suite.GivenServerWithStartCommand(FailScript)
 	task := suite.GivenGDTaskWithIDForServer(1, server)
 
@@ -46,6 +50,8 @@ func (suite *Suite) TestStartScriptReturnFailError() {
 }
 
 func (suite *Suite) TestStartNotExistenceScript() {
+	suite.givenServerDirOfItsUser()
+
 	server := suite.GivenServerWithStartCommand("./not_existence_script.sh")
 	task := suite.GivenGDTaskWithIDForServer(1, server)
 
@@ -64,6 +70,8 @@ func (suite *Suite) TestStartNotExistenceScript() {
 }
 
 func (suite *Suite) TestStartSequenceTasks() {
+	suite.givenServerDirOfItsUser()
+
 	server := suite.GivenServerWithStartAndStopCommand(
 		StartCommandScript,
 		StopCommandScript,
@@ -80,6 +88,8 @@ func (suite *Suite) TestStartSequenceTasks() {
 }
 
 func (suite *Suite) TestRaceTasks() {
+	suite.givenServerDirOfItsUser()
+
 	server := suite.GivenServerWithStartAndStopCommand(
 		SleepAndCheckScript,
 		SleepAndCheckScript,

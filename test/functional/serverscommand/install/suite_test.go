@@ -2,6 +2,7 @@ package install
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/gameap/daemon/internal/app/fsutil"
@@ -16,7 +17,17 @@ type Suite struct {
 func (suite *Suite) SetupTest() {
 	suite.NotInstalledServerSuite.SetupTest()
 
-	err := os.MkdirAll(suite.WorkPath+"/repository", 0777)
+	// The daemon follows no symlink on the way to a local repository, and the
+	// temporary directory of macOS lies below /var, a link to /private/var.
+	workPath, err := filepath.EvalSymlinks(suite.WorkPath)
+	if err != nil {
+		suite.T().Fatal(err)
+	}
+
+	suite.WorkPath = workPath
+	suite.Cfg.WorkPath = workPath
+
+	err = os.MkdirAll(suite.WorkPath+"/repository", 0777)
 	if err != nil {
 		suite.T().Fatal(err)
 	}

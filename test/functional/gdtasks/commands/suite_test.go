@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/gameap/daemon/internal/app/fsutil"
+	"github.com/gameap/daemon/test/functional"
 	"github.com/gameap/daemon/test/functional/gdtasks"
 	"github.com/stretchr/testify/suite"
 )
@@ -47,4 +48,11 @@ func (suite *Suite) TearDownTest() {
 	if err != nil {
 		suite.T().Log(err)
 	}
+}
+
+// givenServerDirOfItsUser gives the server directory to the user the test
+// servers run as, see functional.GiveServerDirToServerUser. The scripts the
+// daemon runs for itself stay root's.
+func (suite *Suite) givenServerDirOfItsUser() {
+	functional.GiveServerDirToServerUser(suite.T(), suite.WorkPath, filepath.Join(suite.WorkPath, "server"))
 }

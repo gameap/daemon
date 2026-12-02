@@ -89,7 +89,7 @@ func (pm *WinSW) Install(ctx context.Context, server *domain.Server, out io.Writ
 			return domain.ErrorResult, errors.New("failed to install service")
 		}
 	} else {
-		result, err = pm.runWinSWCommand(ctx, commandRefresh, server, out)
+		_, err = pm.runWinSWCommand(ctx, commandRefresh, server, out)
 		if err != nil {
 			return domain.ErrorResult, errors.WithMessage(err, "failed to refresh service")
 		}
@@ -247,21 +247,12 @@ func (pm *WinSW) GetOutput(ctx context.Context, server *domain.Server, out io.Wr
 		}
 	}()
 
-	stat, err := f.Stat()
+	// WinSW appends to the log what the game server prints, as fast as it
+	// prints it. A copy to the end of the log followed it for as long as it
+	// grew: what is read is the end of the log as it was when the read began.
+	err = copyLogEnd(out, f, outputSizeLimit)
 	if err != nil {
-		return domain.ErrorResult, errors.WithMessage(err, "failed to get file stat")
-	}
-
-	if stat.Size() > outputSizeLimit {
-		_, err = f.Seek(-outputSizeLimit, io.SeekEnd)
-		if err != nil {
-			return domain.ErrorResult, errors.WithMessage(err, "failed to seek file")
-		}
-	}
-
-	_, err = io.Copy(out, f)
-	if err != nil {
-		return domain.ErrorResult, errors.WithMessage(err, "failed to copy file")
+		return domain.ErrorResult, err
 	}
 
 	return domain.SuccessResult, nil
@@ -276,12 +267,12 @@ func (pm *WinSW) SendInput(
 func (pm *WinSW) tryFixReinstallService(
 	ctx context.Context, server *domain.Server, out io.Writer,
 ) (domain.Result, error) {
-	result, err := pm.runWinSWCommand(ctx, commandUninstall, server, out)
+	_, err := pm.runWinSWCommand(ctx, commandUninstall, server, out)
 	if err != nil {
 		logger.Warn(ctx, errors.WithMessage(err, "failed to uninstall service"))
 	}
 
-	result, err = pm.runWinSWCommand(ctx, commandInstall, server, out)
+	result, err := pm.runWinSWCommand(ctx, commandInstall, server, out)
 	if err != nil {
 		logger.Warn(ctx, errors.WithMessage(err, "failed to install service"))
 	}

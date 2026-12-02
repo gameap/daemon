@@ -133,6 +133,48 @@ func TestRedactArgs(t *testing.T) {
 			expected: []string{"sc", "create", "svc", "password=", "***", "binPath=", "shawl.exe"},
 		},
 		{
+			name:     "bare_key_of_a_flag_takes_the_next_argument",
+			input:    []string{"tool", "--password=", "s3cret", "--verbose"},
+			expected: []string{"tool", "--password=", "***", "--verbose"},
+		},
+		// A command line is split before it runs, and the quotes that held a value with blanks
+		// together are gone from the arguments: `--password="my secret"` is "--password=my secret".
+		{
+			name:     "assignment_with_blanks",
+			input:    []string{"tool", "--password=my secret", "PASSWORD=hunter two", "api_key=k1 k2"},
+			expected: []string{"tool", "--password=***", "PASSWORD=***", "api_key=***"},
+		},
+		{
+			name:     "prefixed_key_with_blanks",
+			input:    []string{"tool", "--db-password=my secret", "--admin-token=a b"},
+			expected: []string{"tool", "--db-password=***", "--admin-token=***"},
+		},
+		{
+			name:     "assignment_with_a_new_line",
+			input:    []string{"tool", "--token=line one\nline two"},
+			expected: []string{"tool", "--token=***"},
+		},
+		{
+			name:     "assignment_inside_an_argument",
+			input:    []string{"psql", "--dsn=host=db password=my secret"},
+			expected: []string{"psql", "--dsn=host=db password=***"},
+		},
+		{
+			name:     "assignment_in_a_script",
+			input:    []string{"sh", "-c", `mysql --password="my secret" -e "select 1"`},
+			expected: []string{"sh", "-c", "mysql --password=***"},
+		},
+		{
+			name:     "flag_in_a_script",
+			input:    []string{"sh", "-c", "mysql --password 's3cret' -e 'select 1'"},
+			expected: []string{"sh", "-c", "mysql --password *** -e 'select 1'"},
+		},
+		{
+			name:     "similar_word_is_left_alone",
+			input:    []string{"tool", "passwordfile=/etc/pw", "--passwords", "x"},
+			expected: []string{"tool", "passwordfile=/etc/pw", "--passwords", "x"},
+		},
+		{
 			name:     "flag_at_end_has_no_value",
 			input:    []string{"tool", "--password"},
 			expected: []string{"tool", "--password"},

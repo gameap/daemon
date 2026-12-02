@@ -31,6 +31,12 @@ var (
 	ErrReplacementHasQueryOrFragment = errors.New("replacement must not contain a query or a fragment")
 )
 
+var (
+	ErrStatePathNotAbsolute = errors.New("state_path must be an absolute path")
+	ErrInvalidStateSubdir   = errors.New("a directory in state_path must be named by a single path element")
+	ErrNotADirectory        = errors.New("not a directory")
+)
+
 type InvalidFileError struct {
 	Previous error
 	Message  string

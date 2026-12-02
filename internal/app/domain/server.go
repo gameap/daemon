@@ -49,6 +49,7 @@ var ErrServerBlocked = errors.New("server is blocked")
 
 type workDirReader interface {
 	WorkDir() string
+	ToolsDir() string
 }
 
 type ServerRepository interface {

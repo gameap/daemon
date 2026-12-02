@@ -16,10 +16,7 @@ import (
 	"github.com/pkg/errors"
 )
 
-const (
-	toolsDirPerm os.FileMode = 0o755
-	toolPerm     os.FileMode = 0o700
-)
+const toolPerm os.FileMode = 0o700
 
 type GetTool struct {
 	cfg *config.Config
@@ -47,7 +44,12 @@ func (g *GetTool) Handle(ctx context.Context, args []string, out io.Writer, _ co
 		)
 	}
 
-	destination := filepath.Join(g.cfg.ToolsPath, source.Name())
+	toolsDir, err := g.cfg.EnsureToolsDir()
+	if err != nil {
+		return int(domain.ErrorResult), errors.WithMessage(err, "[components.GetTool] failed to get tool")
+	}
+
+	destination := filepath.Join(toolsDir, source.Name())
 
 	// The tool is downloaded next to its destination and promoted only once it
 	// is complete and executable: a tool that is already there survives a
@@ -95,15 +97,10 @@ func storedAsServed(source *fetch.Source) bool {
 // left behind when it fails, a file that does not match the checksum of its
 // source included.
 func (g *GetTool) download(ctx context.Context, source *fetch.Source, partial string, out io.Writer) error {
-	err := os.MkdirAll(filepath.Dir(partial), toolsDirPerm)
-	if err != nil {
-		return errors.Wrap(err, "failed to create the tools directory")
-	}
-
 	// The leftover of an interrupted run goes first, and the file is created
 	// anew: whatever stands under that name is neither written into nor, if it
 	// is a symlink, written through.
-	err = removeIfExists(partial)
+	err := removeIfExists(partial)
 	if err != nil {
 		return errors.Wrap(err, "failed to remove a partial download")
 	}

@@ -3,9 +3,11 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
+	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -100,6 +102,10 @@ type Config struct {
 	ToolsPath    string `yaml:"tools_path"`
 	SteamCMDPath string `yaml:"steamcmd_path"`
 
+	// StatePath is the directory the daemon keeps the files it writes for
+	// itself in, the ones nobody but root may change. See StateDir.
+	StatePath string `yaml:"state_path"`
+
 	SteamConfig SteamConfig `yaml:"steam_config"`
 
 	RemoteRepositoryReplacements RepositoryReplacements `yaml:"remote_repository_replacements"`
@@ -129,6 +135,18 @@ type Config struct {
 	// This user has limited permissions and is suitable for running game servers securely.
 	// If false, servers will run under the user specified in the "users" section of the config.
 	UseNetworkServiceUser bool `yaml:"use_network_service_user"`
+
+	// configuredToolsPath is tools_path as configured, once
+	// RelocateUnsafeToolsPath has replaced it. See ConfiguredToolsPath.
+	configuredToolsPath string
+
+	// toolsPathDefault tells that the configuration does not set tools_path,
+	// and that ToolsPath holds the default Init gave it. See
+	// ConfiguredToolsPath.
+	toolsPathDefault bool
+
+	// filePath is the file the configuration was loaded from. See FilePath.
+	filePath string
 }
 
 func NewConfig() *Config {
@@ -139,8 +157,15 @@ func NewConfig() *Config {
 
 func (cfg *Config) Init() error {
 	if cfg.ToolsPath == "" {
-		cfg.ToolsPath = filepath.Join(cfg.WorkPath, "tools")
+		cfg.ToolsPath = filepath.Join(cfg.WorkPath, toolsDirName)
+		cfg.toolsPathDefault = true
 	}
+
+	if cfg.StatePath == "" {
+		cfg.StatePath = defaultStatePath(runtime.GOOS, os.Getenv)
+	}
+
+	cfg.StatePath = filepath.Clean(cfg.StatePath)
 
 	if cfg.TaskManager.RunTaskPeriod == 0 {
 		cfg.TaskManager.RunTaskPeriod = 10 * time.Millisecond
@@ -214,6 +239,12 @@ func (cfg *Config) validate() error {
 
 	if err := cfg.RemoteRepositoryReplacements.validate(); err != nil {
 		return err
+	}
+
+	// A relative state_path would be relative to wherever the daemon happens
+	// to be started.
+	if cfg.StatePath != "" && !filepath.IsAbs(cfg.StatePath) {
+		return errors.WithMessagef(ErrStatePathNotAbsolute, "state_path %q", cfg.StatePath)
 	}
 
 	if cfg.APIKey == "" {
@@ -298,6 +329,12 @@ func (cfg *Config) WorkDir() string {
 	return cfg.WorkPath
 }
 
+// FilePath returns the absolute path of the file the configuration was loaded
+// from, or "" for a configuration that was not loaded from a file.
+func (cfg *Config) FilePath() string {
+	return cfg.filePath
+}
+
 // IsInsecure reports whether the panel connection runs without TLS, either
 // because it is configured explicitly or because the deprecated api_host
 // carries an http:// scheme. Certificates are not validated in that case.
@@ -324,46 +361,4 @@ func (cfg *Config) GRPCAddress() string {
 		host = host[:colonIdx]
 	}
 	return host + ":31718"
-}
-
-func UpdateEnvPath(cfg *Config) error {
-	if cfg.ToolsPath == "" {
-		return nil
-	}
-
-	currentPath := os.Getenv("PATH")
-	pathSeparator := string(os.PathListSeparator)
-	existingPaths := strings.Split(currentPath, pathSeparator)
-
-	existingPathsSet := make(map[string]struct{}, len(existingPaths))
-	for _, p := range existingPaths {
-		existingPathsSet[p] = struct{}{}
-	}
-
-	var pathsToAdd []string
-
-	if info, err := os.Stat(cfg.ToolsPath); err == nil && info.IsDir() {
-		if _, exists := existingPathsSet[cfg.ToolsPath]; !exists {
-			pathsToAdd = append(pathsToAdd, cfg.ToolsPath)
-		}
-
-		entries, err := os.ReadDir(cfg.ToolsPath)
-		if err == nil {
-			for _, entry := range entries {
-				if entry.IsDir() {
-					subdir := filepath.Join(cfg.ToolsPath, entry.Name())
-					if _, exists := existingPathsSet[subdir]; !exists {
-						pathsToAdd = append(pathsToAdd, subdir)
-					}
-				}
-			}
-		}
-	}
-
-	if len(pathsToAdd) == 0 {
-		return nil
-	}
-
-	newPath := strings.Join(pathsToAdd, pathSeparator) + pathSeparator + currentPath
-	return os.Setenv("PATH", newPath)
 }

@@ -69,7 +69,7 @@ func createZip(
 				return errors.Wrapf(writeErr, "failed to write symlink %q", e.name)
 			}
 		default:
-			n, err = copySource(e.root, e.rel, entryWriter, acc.bytesLeft())
+			n, err = copySource(e, entryWriter, acc.bytesLeft())
 			if err != nil {
 				return err
 			}

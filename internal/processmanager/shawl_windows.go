@@ -17,6 +17,7 @@ import (
 	"github.com/gameap/daemon/internal/app/contracts"
 	"github.com/gameap/daemon/internal/app/domain"
 	"github.com/gameap/daemon/pkg/logger"
+	"github.com/gameap/daemon/pkg/shellquote"
 	"github.com/gameap/gameapctl/pkg/oscore"
 	"github.com/pkg/errors"
 	"golang.org/x/sys/windows"
@@ -24,9 +25,6 @@ import (
 )
 
 const (
-	shawlOutputSizeLimit = 30000
-	shawlLogTailLines    = 40
-
 	stateTickerInterval = 500 * time.Millisecond
 	stopTimeout         = 1 * time.Minute
 	startTimeout        = 30 * time.Second
@@ -223,26 +221,9 @@ func (pm *Shawl) GetOutput(ctx context.Context, server *domain.Server, out io.Wr
 		}
 	}()
 
-	truncated, err := seekLogTail(f)
+	err = writeShawlLogEnd(out, f)
 	if err != nil {
 		return domain.ErrorResult, err
-	}
-
-	scanner := newShawlLogScanner(f)
-
-	if truncated {
-		scanner.Scan()
-	}
-
-	for scanner.Scan() {
-		msg := parseShawlLogLine(scanner.Text())
-		if msg != "" {
-			_, _ = out.Write([]byte(msg + "\n"))
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		return domain.ErrorResult, errors.Wrap(err, "failed to read log file")
 	}
 
 	return domain.SuccessResult, nil
@@ -315,7 +296,7 @@ func (pm *Shawl) buildServicePlan(server *domain.Server) (shawlServicePlan, erro
 		return shawlServicePlan{}, errors.WithMessage(err, "failed to build command")
 	}
 
-	if command == "" {
+	if len(command) == 0 {
 		return shawlServicePlan{}, ErrEmptyCommand
 	}
 
@@ -346,7 +327,7 @@ func (pm *Shawl) buildServicePlan(server *domain.Server) (shawlServicePlan, erro
 		NetworkServiceUser: pm.cfg.UseNetworkServiceUser,
 		WorkDir:            processWorkDir,
 		BinaryPathName:     plan.binaryPath,
-		Command:            command,
+		Command:            shellquote.WindowsJoin(command...),
 	}.String()
 
 	return plan, nil
@@ -711,26 +692,6 @@ func (pm *Shawl) missingExecutableHint(server *domain.Server) string {
 		"Check that the game server files are installed and that the start command points at them.\n"
 }
 
-// seekLogTail positions f at the last shawlOutputSizeLimit bytes of the log. It reports whether
-// the file was long enough to be cut, in which case the read starts inside an entry whose
-// beginning is gone and the caller has to discard the fragment before the first newline.
-func seekLogTail(f *os.File) (bool, error) {
-	stat, err := f.Stat()
-	if err != nil {
-		return false, errors.Wrap(err, "failed to get file stat")
-	}
-
-	if stat.Size() <= shawlOutputSizeLimit {
-		return false, nil
-	}
-
-	if _, err := f.Seek(-shawlOutputSizeLimit, io.SeekEnd); err != nil {
-		return false, errors.Wrap(err, "failed to seek file")
-	}
-
-	return true, nil
-}
-
 func (pm *Shawl) writeLogTail(out io.Writer, server *domain.Server) {
 	f, err := os.Open(pm.logPath(server))
 	if err != nil {
@@ -742,12 +703,7 @@ func (pm *Shawl) writeLogTail(out io.Writer, server *domain.Server) {
 
 	// Only the end of the log can hold the lines that explain the failure, and the file grows
 	// until the daily rotation, so it is read from the same bound GetOutput uses.
-	truncated, err := seekLogTail(f)
-	if err != nil {
-		return
-	}
-
-	lines, err := readShawlLogTail(f, shawlLogTailLines, truncated)
+	lines, err := shawlLogTail(f)
 	if err != nil || len(lines) == 0 {
 		return
 	}

@@ -24,18 +24,23 @@ type fakeTransferService struct {
 	uploaded []byte
 	uploads  int
 
-	// downloadCtx is the context the last download stream was opened with.
-	downloadCtx context.Context
+	// downloadCtx is the context the last download stream was opened with,
+	// and downloadOffset the offset it was asked to start the payload at.
+	downloadCtx    context.Context
+	downloadOffset int64
 }
 
 func (f *fakeTransferService) DownloadFile(
-	ctx context.Context, _ *pb.DownloadRequest, _ ...grpc.CallOption,
+	ctx context.Context, req *pb.DownloadRequest, _ ...grpc.CallOption,
 ) (grpc.ServerStreamingClient[pb.DownloadChunk], error) {
 	f.downloadCtx = ctx
+	f.downloadOffset = req.GetOffset()
+
+	rest := f.payload[min(req.GetOffset(), int64(len(f.payload))):]
 
 	return &fakeDownloadStream{
 		fakeChunkReceiver: &fakeChunkReceiver{
-			chunks: []*pb.DownloadChunk{{Data: f.payload, IsFinal: true, ChecksumSha256: sha256Hex(f.payload)}},
+			chunks: []*pb.DownloadChunk{{Data: rest, IsFinal: true, ChecksumSha256: sha256Hex(f.payload)}},
 		},
 	}, nil
 }

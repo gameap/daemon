@@ -3,6 +3,7 @@
 package processmanager
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -10,8 +11,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/user"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -21,6 +24,7 @@ import (
 	"github.com/gameap/daemon/internal/app/domain"
 	"github.com/gameap/daemon/internal/app/fsutil"
 	"github.com/gameap/daemon/pkg/logger"
+	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/pkg/errors"
 )
 
@@ -39,8 +43,16 @@ var (
 	errPodmanStopContainer      = errors.New("failed to stop container")
 	errPodmanRemoveContainer    = errors.New("failed to remove container")
 	errPodmanWaitContainer      = errors.New("failed to wait for container")
+	errPodmanPutArchive         = errors.New("failed to copy into container")
+	errPodmanGetArchive         = errors.New("failed to copy from container")
+	errPodmanInfo               = errors.New("failed to get the podman info")
 	errPodmanInspectContainer   = errors.New("failed to inspect container")
+	errPodmanInspectImage       = errors.New("failed to inspect image")
 	errPodmanGetLogs            = errors.New("failed to get logs")
+
+	errImageVolumeUnfilled = errors.New(
+		"podman fills a volume the image declares only when it starts the container, and has nothing in it to send before",
+	)
 )
 
 // Podman metadata configuration keys (same as Docker for compatibility)
@@ -63,6 +75,10 @@ type Podman struct {
 	cfg        *config.Config
 	socketPath string
 	httpClient *http.Client
+	// streamClient serves the requests that last as long as what they wait
+	// for, a container that runs or an image that is pulled. Only the context
+	// of the caller bounds them.
+	streamClient *http.Client
 	// confineOpts name the boundaries a server directory is opened within, see
 	// fsutil.OpenDir.
 	confineOpts []fsutil.ConfineOption
@@ -87,7 +103,8 @@ func NewPodman(cfg *config.Config, _, _ contracts.Executor, confineOpts ...fsuti
 			Transport: transport,
 			Timeout:   5 * time.Minute,
 		},
-		confineOpts: confineOpts,
+		streamClient: &http.Client{Transport: transport},
+		confineOpts:  confineOpts,
 	}
 }
 
@@ -116,6 +133,16 @@ func (pm *Podman) apiURL(path string) string {
 }
 
 func (pm *Podman) doRequest(ctx context.Context, method, path string, body interface{}) (*http.Response, error) {
+	return pm.do(ctx, pm.httpClient, method, path, body)
+}
+
+func (pm *Podman) doStreamRequest(ctx context.Context, method, path string) (*http.Response, error) {
+	return pm.do(ctx, pm.streamClient, method, path, nil)
+}
+
+func (pm *Podman) do(
+	ctx context.Context, httpClient *http.Client, method, path string, body interface{},
+) (*http.Response, error) {
 	var bodyReader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -134,7 +161,7 @@ func (pm *Podman) doRequest(ctx context.Context, method, path string, body inter
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	return pm.httpClient.Do(req)
+	return httpClient.Do(req)
 }
 
 func (pm *Podman) Install(ctx context.Context, server *domain.Server, out io.Writer) (domain.Result, error) {
@@ -155,116 +182,186 @@ func (pm *Podman) runInstallation(
 	installImage, installScript string,
 	out io.Writer,
 ) (domain.Result, error) {
-	// 1. Pull installation image
 	_, _ = out.Write([]byte(fmt.Sprintf("Pulling installation image %s...\n", installImage)))
 	if err := pm.pullImageByName(ctx, installImage, out); err != nil {
 		return domain.ErrorResult, errors.Wrap(err, "failed to pull installation image")
 	}
 
-	// 2. Write script to temp file in WorkDir
-	workDir := server.WorkDir(pm.cfg)
-
-	serverDir, err := fsutil.OpenDir(pm.cfg.WorkDir(), server.Dir(), serverDirPerm, pm.confineOpts...)
+	uid, gid, err := pm.getUserIDs(server)
 	if err != nil {
-		return domain.ErrorResult, errors.WithMessage(err, "failed to open server directory inside the work directory")
+		return domain.ErrorResult, errors.WithMessage(err, "failed to get user IDs of the game server user")
 	}
-	defer serverDir.Close()
 
-	if err := writeInstallScript(serverDir, installScript); err != nil {
-		return domain.ErrorResult, errors.WithMessage(err, "failed to write installation script")
+	inst, err := openContainerInstall(
+		ctx, pm.cfg, server, pm.confineOpts, lookupContainerConfig(pm.cfg, server, keyPodmanInstallationUser), uid, gid,
+		func() (engineUsers, error) { return pm.containerUsers(ctx) }, out,
+	)
+	if err != nil {
+		return domain.ErrorResult, err
 	}
-	defer removeInstallScript(serverDir)
+	defer inst.close()
 
-	// 3. Create temp container name
-	tempName := fmt.Sprintf("gameap-install-%s", server.XID())
+	tempName := installContainerName(server)
 
-	// 4. Build environment
 	env, err := server.EnvironmentVarsWithPaths(pm.cfg, domain.CommandPaths{Dir: installationContainerWorkDir})
 	if err != nil {
 		return domain.ErrorResult, errors.WithMessage(err, "failed to build server environment")
 	}
 
-	// 5. Determine user for installation container
-	// Default to root for installation (most scripts need root for apt/yum/etc)
-	// User can override via docker_installation_user config
-	installUser := pm.getConfig(server, keyPodmanInstallationUser)
-	// If not specified, leave empty (runs as root)
-
-	// 6. Remove existing container if any
+	// A container left by an installation that did not finish may still be
+	// running, and writing into the server directory.
 	_ = pm.removeContainer(ctx, tempName)
 
-	// 7. Create container spec
 	entrypoint := getInstallationEntrypoint(pm.getConfig(server, keyPodmanInstallationEntrypoint), installScript)
-	spec := pm.buildInstallSpec(tempName, installImage, workDir, entrypoint, installUser, env)
+	spec := pm.buildInstallSpec(tempName, installImage, entrypoint, inst, env)
 
-	// Debug: log installation container configuration
 	specJSON, _ := json.MarshalIndent(spec, "", "  ")
 	_, _ = out.Write([]byte(fmt.Sprintf("Installation container config:\n%s\n", specJSON)))
 
-	// 8. Create container
+	if err = inst.checkMountSource(); err != nil {
+		return domain.ErrorResult, err
+	}
+
 	_, _ = out.Write([]byte("Creating installation container...\n"))
 	containerID, err := pm.createContainer(ctx, spec)
 	if err != nil {
 		return domain.ErrorResult, errors.Wrap(err, "failed to create installation container")
 	}
 
-	// 9. Start container
-	_, _ = out.Write([]byte("Starting installation container...\n"))
-	if err := pm.startContainer(ctx, containerID); err != nil {
-		_ = pm.removeContainer(ctx, containerID)
-		return domain.ErrorResult, errors.Wrap(err, "failed to start installation container")
+	remove := func(ctx context.Context) error {
+		return pm.removeContainer(ctx, containerID)
 	}
 
-	// 10. Wait for container to finish
-	exitCode, err := pm.waitContainer(ctx, containerID)
-	if err != nil {
-		_ = pm.removeContainer(ctx, containerID)
-		return domain.ErrorResult, errors.Wrap(err, "error waiting for installation container")
+	if err = pm.prepareInstallContainer(ctx, containerID, inst, installScript); err != nil {
+		_ = removeInstallContainer(ctx, remove)
+
+		return domain.ErrorResult, err
 	}
 
-	// 11. Get logs
-	logs, _ := pm.getLogs(ctx, containerID, podmanMaxLogTailLines*10)
-	_, _ = out.Write([]byte(logs))
+	inst.containerStarts()
 
-	// 12. Remove container
-	_ = pm.removeContainer(ctx, containerID)
-
-	if exitCode != 0 {
-		return domain.ErrorResult, errors.Wrapf(errPodmanInstallationFailed, "exit code %d", exitCode)
-	}
-
-	// 13. Change ownership of installed files to server user
-	uid, gid, err := pm.getUserIDs(server)
-	if err != nil {
-		return domain.ErrorResult, errors.Wrap(err, "failed to get user IDs for chown")
-	}
-	_, _ = out.Write([]byte(fmt.Sprintf("Changing ownership to %s:%s...\n", uid, gid)))
-	if err := chownRecursive(serverDir, uid, gid); err != nil {
-		return domain.ErrorResult, errors.Wrap(err, "failed to change ownership of installed files")
+	runErr := pm.runInstallContainer(ctx, containerID, out)
+	if err = inst.finish(runErr, removeInstallContainer(ctx, remove)); err != nil {
+		return domain.ErrorResult, err
 	}
 
 	_, _ = out.Write([]byte("Installation completed successfully\n"))
+
 	return domain.SuccessResult, nil
 }
 
+// containerUsers tells what podman runs the users of its containers as on the
+// node: root of a container is another user where podman runs rootless. A user
+// namespace containers.conf gives every container by default, which the
+// installation container gets as it asks for none, is not looked for, and is
+// taken for none.
+func (pm *Podman) containerUsers(ctx context.Context) (engineUsers, error) {
+	resp, err := pm.doRequest(ctx, http.MethodGet, "/info", nil)
+	if err != nil {
+		return nodeUsers, errors.Wrap(err, "failed to ask podman whether it runs rootless")
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nodeUsers, errors.Wrapf(errPodmanInfo, "%s", string(body))
+	}
+
+	var info struct {
+		Host struct {
+			Security struct {
+				Rootless bool `json:"rootless"`
+			} `json:"security"`
+		} `json:"host"`
+	}
+	if err = json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		return nodeUsers, errors.Wrap(err, "failed to decode the podman info")
+	}
+
+	if info.Host.Security.Rootless {
+		return rootlessEngine, nil
+	}
+
+	return nodeUsers, nil
+}
+
+// prepareInstallContainer readies the server directory for the container that
+// has been created, see containerInstall.containerCreated, and puts the
+// installation script into the container, before anything in it runs. Podman
+// gives the script to the user the container runs as.
+func (pm *Podman) prepareInstallContainer(
+	ctx context.Context, containerID string, inst *containerInstall, installScript string,
+) error {
+	if err := inst.containerCreated(ctx, pm.installArchive(containerID)); err != nil {
+		return err
+	}
+
+	archive, err := inst.scriptArchive(installScript)
+	if err != nil {
+		return err
+	}
+
+	if err = pm.putArchive(ctx, containerID, installScriptArchiveDir, archive); err != nil {
+		return errors.WithMessage(err, "failed to copy the installation script into the installation container")
+	}
+
+	return inst.checkMountSource()
+}
+
+// runInstallContainer starts the installation container, waits for it to
+// exit and writes its output, the output of one the wait failed for included:
+// the context of the installation may be what ended the wait. The output is
+// passed on as it is read, see getLogs, and is over when this returns, so
+// nothing writes to out behind the sweep that follows.
+func (pm *Podman) runInstallContainer(ctx context.Context, containerID string, out io.Writer) error {
+	_, _ = out.Write([]byte("Starting installation container...\n"))
+	if err := pm.startContainer(ctx, containerID); err != nil {
+		return errors.WithMessage(err, "failed to start installation container")
+	}
+
+	exitCode, waitErr := pm.waitContainer(ctx, containerID)
+
+	logsCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), installLogsTimeout)
+	defer cancel()
+
+	_ = pm.getLogs(logsCtx, containerID, podmanMaxLogTailLines*10, out)
+
+	if waitErr != nil {
+		return errors.WithMessage(waitErr, "error waiting for installation container")
+	}
+
+	if exitCode != 0 {
+		return errors.Wrapf(errPodmanInstallationFailed, "exit code %d", exitCode)
+	}
+
+	return nil
+}
+
 func (pm *Podman) buildInstallSpec(
-	name, image, workDir, entrypoint, user string, env map[string]string,
+	name, image, entrypoint string, inst *containerInstall, env map[string]string,
 ) map[string]interface{} {
-	return map[string]interface{}{
+	spec := map[string]interface{}{
 		"name":     name,
 		"image":    image,
 		"work_dir": installationContainerWorkDir,
-		"command":  []string{entrypoint, "-e", installationContainerWorkDir + "/" + installScriptName},
+		"command":  []string{entrypoint, "-e", installScriptPath},
 		"env":      env,
-		"user":     user,
+		"user":     inst.user.spec,
 		"mounts": []map[string]interface{}{
 			{
-				"source":      workDir,
+				"source":      inst.source,
 				"destination": installationContainerWorkDir,
 				"type":        "bind",
 			},
 		},
+		"no_new_privileges": true,
 	}
+
+	if capDrop := inst.user.capDrop(); len(capDrop) > 0 {
+		spec["cap_drop"] = capDrop
+	}
+
+	return spec
 }
 
 func (pm *Podman) pullImage(ctx context.Context, server *domain.Server, out io.Writer) (domain.Result, error) {
@@ -281,7 +378,7 @@ func (pm *Podman) pullImage(ctx context.Context, server *domain.Server, out io.W
 
 func (pm *Podman) pullImageByName(ctx context.Context, imageName string, out io.Writer) error {
 	path := fmt.Sprintf("/images/pull?reference=%s", imageName)
-	resp, err := pm.doRequest(ctx, http.MethodPost, path, nil)
+	resp, err := pm.doStreamRequest(ctx, http.MethodPost, path)
 	if err != nil {
 		return errors.Wrap(err, "failed to pull image")
 	}
@@ -414,17 +511,17 @@ func (pm *Podman) Status(ctx context.Context, server *domain.Server, out io.Writ
 	return domain.ErrorResult, nil
 }
 
+// GetOutput writes the last podmanMaxLogTailLines lines of the output of the
+// container to out as they are read, see getLogs.
 func (pm *Podman) GetOutput(ctx context.Context, server *domain.Server, out io.Writer) (domain.Result, error) {
 	containerName := pm.resolveContainerName(ctx, server)
-	logs, err := pm.getLogs(ctx, containerName, podmanMaxLogTailLines)
-	if err != nil {
+	if err := pm.getLogs(ctx, containerName, podmanMaxLogTailLines, out); err != nil {
 		if isPodmanNotFoundError(err) {
 			return domain.ErrorResult, nil
 		}
 		return domain.ErrorResult, errors.Wrap(err, "failed to get container logs")
 	}
 
-	_, _ = out.Write([]byte(logs))
 	return domain.SuccessResult, nil
 }
 
@@ -676,8 +773,20 @@ func (pm *Podman) stopContainer(ctx context.Context, nameOrID string) error {
 	return nil
 }
 
+// removeContainer removes the container nameOrID with the anonymous volumes
+// podman created for it: the volumes its image declares where nothing is
+// mounted. Every container the daemon removes is gone for good, see
+// Docker.removeContainer. The libpod endpoint takes "volumes" for that, and
+// ignores "v", which the API reference of podman names: only its
+// Docker-compatible endpoint reads "v", in podman 3.4 to 6.2 alike.
+//
+// force=true has podman stop a container that still runs before it removes
+// it, where Docker kills it at once: podman sends the container its stop
+// signal, kills it if it still runs once its stop timeout has passed, 10
+// seconds unless stop_timeout in containers.conf says otherwise, and answers
+// when the container is gone.
 func (pm *Podman) removeContainer(ctx context.Context, nameOrID string) error {
-	path := fmt.Sprintf("/containers/%s?force=true", nameOrID)
+	path := fmt.Sprintf("/containers/%s?force=true&volumes=true", nameOrID)
 	resp, err := pm.doRequest(ctx, http.MethodDelete, path, nil)
 	if err != nil {
 		return err
@@ -696,7 +805,7 @@ func (pm *Podman) removeContainer(ctx context.Context, nameOrID string) error {
 
 func (pm *Podman) waitContainer(ctx context.Context, nameOrID string) (int, error) {
 	path := fmt.Sprintf("/containers/%s/wait", nameOrID)
-	resp, err := pm.doRequest(ctx, http.MethodPost, path, nil)
+	resp, err := pm.doStreamRequest(ctx, http.MethodPost, path)
 	if err != nil {
 		return -1, err
 	}
@@ -707,14 +816,200 @@ func (pm *Podman) waitContainer(ctx context.Context, nameOrID string) (int, erro
 		return -1, errors.Wrapf(errPodmanWaitContainer, "%s", string(body))
 	}
 
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return -1, errors.Wrap(err, "failed to read wait response")
+	}
+
+	return parsePodmanExitCode(body)
+}
+
+// parsePodmanExitCode reads what the libpod wait endpoint answers: the exit
+// code as a bare number. The {"StatusCode": n} object of the Docker-compatible
+// endpoint is taken as well.
+func parsePodmanExitCode(body []byte) (int, error) {
+	var exitCode int
+	if err := json.Unmarshal(body, &exitCode); err == nil {
+		return exitCode, nil
+	}
+
 	var waitResp struct {
 		StatusCode int `json:"StatusCode"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&waitResp); err != nil {
-		return -1, errors.Wrap(err, "failed to decode wait response")
+	if err := json.Unmarshal(body, &waitResp); err != nil {
+		return -1, errors.Wrapf(err, "failed to decode wait response %q", body)
 	}
 
 	return waitResp.StatusCode, nil
+}
+
+// putArchive extracts the tar stream archive into dir of the container. For a
+// libpod request podman gives what it extracts to the user the container runs
+// as.
+func (pm *Podman) putArchive(ctx context.Context, nameOrID, dir string, archive io.Reader) error {
+	query := url.Values{}
+	query.Set("path", dir)
+
+	path := fmt.Sprintf("/containers/%s/archive?%s", nameOrID, query.Encode())
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, pm.apiURL(path), archive)
+	if err != nil {
+		return errors.Wrap(err, "failed to create request")
+	}
+
+	req.Header.Set("Content-Type", "application/x-tar")
+
+	resp, err := pm.httpClient.Do(req)
+	if err != nil {
+		return errors.Wrap(err, "failed to send the archive")
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return errors.Wrapf(errPodmanPutArchive, "%s", string(body))
+	}
+
+	return nil
+}
+
+// getArchive reads path in the container as the tar stream the archive
+// endpoint answers with. A path that is not there is reported as
+// os.ErrNotExist. Podman follows a symlink at path within the filesystem of
+// the container, and looks the user of the container up before it answers: it
+// refuses the request for a user the image has no entry for. For a container
+// that has not started, Podman tells a path below the target of a mount or of
+// a volume by the target as written, not through the symlinks of the image,
+// and reads any other path in the filesystem of the image: /etc/passwd is the
+// file it looks the user up in when it starts the container, whatever the
+// image makes of /mnt/server or /etc, see containerArchive. A path in a volume
+// the image declares it reads in that volume, which is empty until the
+// container starts, see installArchive.
+func (pm *Podman) getArchive(ctx context.Context, nameOrID, path string) (io.ReadCloser, error) {
+	query := url.Values{}
+	query.Set("path", path)
+
+	resp, err := pm.doRequest(ctx, http.MethodGet,
+		fmt.Sprintf("/containers/%s/archive?%s", nameOrID, query.Encode()), nil)
+	if err != nil {
+		return nil, errors.Wrapf(err, "failed to read %s in the container", path)
+	}
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return resp.Body, nil
+	case http.StatusNotFound:
+		_ = resp.Body.Close()
+
+		return nil, errors.Wrapf(os.ErrNotExist, "%s in the container", path)
+	default:
+		defer resp.Body.Close()
+
+		body, _ := io.ReadAll(resp.Body)
+
+		return nil, errors.Wrapf(errPodmanGetArchive, "%s: %s", path, strings.TrimSpace(string(body)))
+	}
+}
+
+// installArchive reads a path in the installation container that has been
+// created, see getArchive. Where podman has nothing there, it tells whether
+// the image declares a volume over the path: podman creates such a volume
+// empty with the container and fills it from the image only when it starts
+// the container, so until then the path is not there for the archive
+// endpoint, whatever the image holds. That is told as errImageVolumeUnfilled,
+// not as a path the image does not have.
+func (pm *Podman) installArchive(containerID string) containerArchive {
+	return func(ctx context.Context, file string) (io.ReadCloser, error) {
+		stream, err := pm.getArchive(ctx, containerID, file)
+		if !errors.Is(err, os.ErrNotExist) {
+			return stream, err
+		}
+
+		volume, inspectErr := pm.imageVolumeOver(ctx, containerID, file)
+
+		switch {
+		case inspectErr != nil:
+			return nil, errors.WithMessagef(inspectErr,
+				"podman has no %s in the installation container, and did not tell whether the image declares a "+
+					"volume over it", file)
+		case volume != "":
+			return nil, errors.Wrapf(errImageVolumeUnfilled, "the image declares %s a volume", volume)
+		default:
+			return nil, err
+		}
+	}
+}
+
+// imageVolumeOver returns the volume the image of the container declares that
+// file is in, see volumeOver, or "" where it declares none.
+func (pm *Podman) imageVolumeOver(ctx context.Context, containerID, file string) (string, error) {
+	var created struct {
+		Image string `json:"Image"`
+	}
+	if err := pm.inspect(ctx, "/containers/"+url.PathEscape(containerID)+"/json", errPodmanInspectContainer,
+		&created); err != nil {
+		return "", err
+	}
+
+	if created.Image == "" {
+		return "", errors.Wrapf(errPodmanInspectContainer, "podman told no image of the container %s", containerID)
+	}
+
+	var image struct {
+		Config struct {
+			Volumes map[string]struct{} `json:"Volumes"`
+		} `json:"Config"`
+	}
+	if err := pm.inspect(ctx, "/images/"+url.PathEscape(created.Image)+"/json", errPodmanInspectImage,
+		&image); err != nil {
+		return "", err
+	}
+
+	return volumeOver(image.Config.Volumes, file), nil
+}
+
+// volumeOver returns the volume of volumes, by the paths in the container
+// they are declared at, that file lies below: the innermost where they nest,
+// which podman reads file in. Podman goes by the paths as written, not through
+// the symlinks of the image, see getArchive. A volume declared at file itself
+// is not one: podman sends it as the empty directory it is.
+func volumeOver(volumes map[string]struct{}, file string) string {
+	file = path.Clean(file)
+	over := ""
+
+	for volume := range volumes {
+		volume = path.Clean(volume)
+
+		below := volume == "/" || strings.HasPrefix(file, volume+"/")
+		if below && len(volume) > len(over) {
+			over = volume
+		}
+	}
+
+	return over
+}
+
+// inspect decodes into v what podman answers a request for what it knows of
+// the container or the image at apiPath with. failed is what an answer other
+// than 200 is told as.
+func (pm *Podman) inspect(ctx context.Context, apiPath string, failed error, v any) error {
+	resp, err := pm.doRequest(ctx, http.MethodGet, apiPath, nil)
+	if err != nil {
+		return errors.Wrapf(err, "failed to ask podman for %s", apiPath)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+
+		return errors.Wrapf(failed, "%s", strings.TrimSpace(string(body)))
+	}
+
+	if err = json.NewDecoder(resp.Body).Decode(v); err != nil {
+		return errors.Wrapf(err, "failed to decode what podman answered for %s", apiPath)
+	}
+
+	return nil
 }
 
 func (pm *Podman) inspectContainer(ctx context.Context, nameOrID string) (bool, string, error) {
@@ -747,29 +1042,76 @@ func (pm *Podman) inspectContainer(ctx context.Context, nameOrID string) (bool, 
 	return inspectResp.State.Running, inspectResp.State.Status, nil
 }
 
-func (pm *Podman) getLogs(ctx context.Context, nameOrID string, tailLines int) (string, error) {
+// getLogs writes the last tailLines lines of the output of the container to
+// out as they are read, see copyPodmanLogs. Podman counts lines by their
+// newlines: a line the container never ends is one line however long it
+// grows, so the container decides how much the answer holds. None of it is
+// gathered here, and what out keeps of it is for out to bound. A failure
+// leaves out with what came before it.
+func (pm *Podman) getLogs(ctx context.Context, nameOrID string, tailLines int, out io.Writer) error {
 	path := fmt.Sprintf("/containers/%s/logs?stdout=true&stderr=true&tail=%d", nameOrID, tailLines)
 	resp, err := pm.doRequest(ctx, http.MethodGet, path, nil)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
-		return "", errors.New("container not found")
+		return errors.New("container not found")
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return "", errors.Wrapf(errPodmanGetLogs, "%s", string(body))
+		return errors.Wrapf(errPodmanGetLogs, "%s", string(body))
 	}
 
-	logs, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", errors.Wrap(err, "failed to read logs")
+	if err = copyPodmanLogs(out, resp.Body); err != nil {
+		return errors.WithMessage(err, "failed to read logs")
 	}
 
-	return string(logs), nil
+	return nil
+}
+
+// copyPodmanLogs copies the output the libpod logs endpoint answers with to out
+// as plain text. The endpoint multiplexes stdout and stderr whatever the log
+// driver, a container with a terminal included: every chunk follows a header
+// of 8 bytes, the stream, 1 or 2, three zero bytes and the length of the
+// chunk, big-endian. Both streams go to out, in the order they came, as the
+// installation output and the console take them, a piece of at most
+// logPieceLen at a time as they are read, see copyLogFrames. Podman decides
+// how long a chunk is: 4.7 and later send each piece conmon cut a line into
+// on its own, 4.6 and older join the pieces of a k8s-file line and send the
+// line in one chunk, however long the container made it. Output that does
+// not start with such a header is copied as it is.
+func copyPodmanLogs(out io.Writer, body io.Reader) error {
+	reader := bufio.NewReader(body)
+
+	head, err := reader.Peek(logFrameHeaderLen)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return errors.Wrap(err, "failed to read the logs")
+	}
+
+	if !isPodmanLogHeader(head) {
+		if _, err = io.Copy(out, reader); err != nil {
+			return errors.Wrap(err, "failed to read the logs")
+		}
+
+		return nil
+	}
+
+	if err = copyLogFrames(out, reader); err != nil {
+		return errors.WithMessage(err, "failed to demultiplex the logs")
+	}
+
+	return nil
+}
+
+// isPodmanLogHeader reports whether head is the header of a chunk of stdout or
+// stderr in a multiplexed log stream.
+func isPodmanLogHeader(head []byte) bool {
+	return len(head) == logFrameHeaderLen &&
+		(head[0] == byte(stdcopy.Stdout) || head[0] == byte(stdcopy.Stderr)) &&
+		head[1] == 0 && head[2] == 0 && head[3] == 0
 }
 
 func (pm *Podman) imageExists(ctx context.Context, imageName string) bool {

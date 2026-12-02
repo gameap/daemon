@@ -19,17 +19,19 @@ import (
 func setCMDSysProcCredential(cmd *exec.Cmd, options contracts.ExecutorOptions) (*exec.Cmd, error) {
 	u, err := user.LookupId(options.UID)
 	if err != nil {
-		return nil, errors.WithMessage(err, "[game_server_commands.installator] invalid user uid")
+		return nil, errors.Wrapf(err, "failed to look up the user with uid %q", options.UID)
 	}
 
-	uid, err := strconv.Atoi(u.Uid)
+	// An id that does not fit in uid_t would wrap around to another one, root
+	// among them.
+	uid, err := strconv.ParseUint(u.Uid, 10, 32)
 	if err != nil {
-		return nil, errors.WithMessage(err, "[game_server_commands.installator] invalid user uid")
+		return nil, errors.Wrapf(err, "invalid uid %q of user %s", u.Uid, u.Username)
 	}
 
-	gid, err := strconv.Atoi(u.Gid)
+	gid, err := strconv.ParseUint(u.Gid, 10, 32)
 	if err != nil {
-		return nil, errors.WithMessage(err, "[game_server_commands.installator] invalid user gid")
+		return nil, errors.Wrapf(err, "invalid gid %q of user %s", u.Gid, u.Username)
 	}
 
 	credential := &syscall.Credential{
@@ -41,8 +43,14 @@ func setCMDSysProcCredential(cmd *exec.Cmd, options contracts.ExecutorOptions) (
 		credential.Groups = groups
 	}
 
-	cmd.SysProcAttr = &syscall.SysProcAttr{}
-	cmd.SysProcAttr.Credential = credential
+	// The command starts a session of its own, which has no controlling
+	// terminal. In the session of a daemon started from a terminal, as from a
+	// root shell by hand, it could open that terminal as /dev/tty and put
+	// input into it with TIOCSTI, which the shell then reads as typed by root.
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Credential: credential,
+		Setsid:     true,
+	}
 
 	env := os.Environ()
 	for key, value := range options.Env {
@@ -69,7 +77,7 @@ func supplementaryGroups(u *user.User) []uint32 {
 
 	groups := make([]uint32, 0, len(groupIDs))
 	for _, g := range groupIDs {
-		n, convErr := strconv.Atoi(g)
+		n, convErr := strconv.ParseUint(g, 10, 32)
 		if convErr != nil {
 			log.Error(errors.Wrapf(convErr, "invalid supplementary group id %q for user %s", g, u.Username))
 

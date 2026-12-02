@@ -3,12 +3,14 @@
 package processmanager
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"os/user"
 	"path/filepath"
 	"strconv"
@@ -34,9 +36,17 @@ const (
 	defaultImage       = "docker.io/gameap/debian"
 	defaultStopTimeout = 30 * time.Second
 	maxLogTailLines    = "500"
+
+	// installImageProbeSuffix ends the name of the container an installation
+	// reads files of its image through, after the name of the installation
+	// container, see Docker.imageArchive.
+	installImageProbeSuffix = "-image"
 )
 
-var errInstallationFailed = errors.New("installation failed")
+var (
+	errInstallationFailed = errors.New("installation failed")
+	errNoImageOfContainer = errors.New("the container engine tells no image the container was created from")
+)
 
 // Docker metadata configuration keys
 const (
@@ -149,66 +159,57 @@ func (pm *Docker) runInstallation(
 	installImage, installScript string,
 	out io.Writer,
 ) (domain.Result, error) {
-	// 1. Pull installation image
 	_, _ = out.Write([]byte(fmt.Sprintf("Pulling installation image %s...\n", installImage)))
 	if err := pm.pullImageByName(ctx, installImage, out); err != nil {
 		return domain.ErrorResult, errors.Wrap(err, "failed to pull installation image")
 	}
 
-	// 2. Write script to temp file in WorkDir
-	workDir := server.WorkDir(pm.cfg)
-
-	serverDir, err := fsutil.OpenDir(pm.cfg.WorkDir(), server.Dir(), serverDirPerm, pm.confineOpts...)
+	uid, gid, err := pm.getUserIDs(server)
 	if err != nil {
-		return domain.ErrorResult, errors.WithMessage(err, "failed to open server directory inside the work directory")
+		return domain.ErrorResult, errors.WithMessage(err, "failed to get user IDs of the game server user")
 	}
-	defer serverDir.Close()
 
-	if err := writeInstallScript(serverDir, installScript); err != nil {
-		return domain.ErrorResult, errors.WithMessage(err, "failed to write installation script")
+	inst, err := openContainerInstall(
+		ctx, pm.cfg, server, pm.confineOpts, lookupContainerConfig(pm.cfg, server, keyDockerInstallationUser), uid, gid,
+		func() (engineUsers, error) { return pm.containerUsers(ctx) }, out,
+	)
+	if err != nil {
+		return domain.ErrorResult, err
 	}
-	defer removeInstallScript(serverDir)
+	defer inst.close()
 
-	// 3. Create temp container name
-	tempName := fmt.Sprintf("gameap-install-%s", server.XID())
+	tempName := installContainerName(server)
 
-	// 4. Build environment
 	envVars, err := server.EnvironmentVarsWithPaths(pm.cfg, domain.CommandPaths{Dir: installationContainerWorkDir})
 	if err != nil {
 		return domain.ErrorResult, errors.WithMessage(err, "failed to build server environment")
 	}
 
-	env := buildEnvSlice(envVars)
-
-	// 5. Determine user for installation container
-	// Default to root for installation (most scripts need root for apt/yum/etc)
-	// User can override via docker_installation_user config
-	installUser := pm.getConfig(server, keyDockerInstallationUser)
-	// If not specified, leave empty (runs as root)
-
-	// 6. Container config for installation
 	containerConfig := &container.Config{
 		Image:      installImage,
 		WorkingDir: installationContainerWorkDir,
 		Cmd: []string{
 			getInstallationEntrypoint(pm.getConfig(server, keyDockerInstallationEntrypoint), installScript),
 			"-e",
-			installationContainerWorkDir + "/" + installScriptName,
+			installScriptPath,
 		},
-		Env:  env,
-		User: installUser,
+		Env:  buildEnvSlice(envVars),
+		User: inst.user.spec,
 	}
 
 	hostConfig := &container.HostConfig{
 		Mounts: []mount.Mount{{
 			Type:   mount.TypeBind,
-			Source: workDir,
+			Source: inst.source,
 			Target: installationContainerWorkDir,
 		}},
+		SecurityOpt: []string{installNoNewPrivileges},
+		CapDrop:     inst.user.capDrop(),
 	}
 
-	// 7. Remove existing container if any
-	_, _ = pm.client.ContainerRemove(ctx, tempName, client.ContainerRemoveOptions{Force: true})
+	// A container left by an installation that did not finish may still be
+	// running, and writing into the server directory.
+	_ = pm.removeContainer(ctx, tempName, true)
 
 	configJSON, _ := json.MarshalIndent(map[string]interface{}{
 		"image":        containerConfig.Image,
@@ -217,11 +218,16 @@ func (pm *Docker) runInstallation(
 		"user":         containerConfig.User,
 		"exposedPorts": containerConfig.ExposedPorts,
 		"mounts":       hostConfig.Mounts,
+		"securityOpt":  hostConfig.SecurityOpt,
+		"capDrop":      hostConfig.CapDrop,
 		"env":          containerConfig.Env,
 	}, "", "  ")
 	_, _ = out.Write([]byte(fmt.Sprintf("Installation container config:\n%s\n", configJSON)))
 
-	// 8. Create and start container
+	if err = inst.checkMountSource(); err != nil {
+		return domain.ErrorResult, err
+	}
+
 	_, _ = out.Write([]byte("Creating installation container...\n"))
 	resp, err := pm.client.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Config:     containerConfig,
@@ -232,17 +238,222 @@ func (pm *Docker) runInstallation(
 		return domain.ErrorResult, errors.Wrap(err, "failed to create installation container")
 	}
 
-	_, _ = out.Write([]byte("Starting installation container...\n"))
-	if _, err := pm.client.ContainerStart(ctx, resp.ID, client.ContainerStartOptions{}); err != nil {
-		_, _ = pm.client.ContainerRemove(ctx, resp.ID, client.ContainerRemoveOptions{Force: true})
-		return domain.ErrorResult, errors.Wrap(err, "failed to start installation container")
+	remove := func(ctx context.Context) error {
+		err := pm.removeContainer(ctx, resp.ID, true)
+		if err != nil && !cerrdefs.IsNotFound(err) {
+			return errors.Wrap(err, "failed to remove container")
+		}
+
+		return nil
 	}
 
-	// 9. Stream logs in real-time
+	if err = pm.prepareInstallContainer(ctx, resp.ID, tempName, inst, installScript); err != nil {
+		_ = removeInstallContainer(ctx, remove)
+
+		return domain.ErrorResult, err
+	}
+
+	inst.containerStarts()
+
+	runErr := pm.runInstallContainer(ctx, resp.ID, out)
+	if err = inst.finish(runErr, removeInstallContainer(ctx, remove)); err != nil {
+		return domain.ErrorResult, err
+	}
+
+	_, _ = out.Write([]byte("Installation completed successfully\n"))
+
+	return domain.SuccessResult, nil
+}
+
+// containerUsers tells what Docker runs the users of its containers as on the
+// node, by its security options: "name=userns" where it remaps them, which
+// userns-remap has it do, and "name=rootless" where it runs rootless.
+func (pm *Docker) containerUsers(ctx context.Context) (engineUsers, error) {
+	info, err := pm.client.Info(ctx, client.InfoOptions{})
+	if err != nil {
+		return nodeUsers, errors.Wrap(err, "failed to ask the container engine what it runs the users of containers as")
+	}
+
+	users := nodeUsers
+
+	for _, option := range info.Info.SecurityOptions {
+		for _, field := range strings.Split(option, ",") {
+			switch field {
+			case "name=userns":
+				return remappedUsers, nil
+			case "name=rootless":
+				users = rootlessEngine
+			}
+		}
+	}
+
+	return users, nil
+}
+
+// prepareInstallContainer readies the server directory for the container that
+// has been created as containerName, see containerInstall.containerCreated,
+// and puts the installation script into the container, before anything in it
+// runs.
+func (pm *Docker) prepareInstallContainer(
+	ctx context.Context, containerID, containerName string, inst *containerInstall, installScript string,
+) error {
+	err := inst.containerCreated(ctx, pm.imageArchive(containerID, containerName+installImageProbeSuffix))
+	if err != nil {
+		return err
+	}
+
+	archive, err := inst.scriptArchive(installScript)
+	if err != nil {
+		return err
+	}
+
+	_, err = pm.client.CopyToContainer(ctx, containerID, client.CopyToContainerOptions{
+		DestinationPath: installScriptArchiveDir,
+		Content:         archive,
+	})
+	if err != nil {
+		return errors.Wrap(err, "failed to copy the installation script into the installation container")
+	}
+
+	return inst.checkMountSource()
+}
+
+// imageArchive reads paths where Docker reads /etc/passwd to look the user of
+// the installation container containerID up when it starts it: in the
+// filesystem of the container, the image it was created from and what Docker
+// adds to every container, without the mounts of the container. The archive
+// endpoint answers with the mounts in place, and Docker mounts the server
+// directory wherever the path to its target leads in the image: where
+// /mnt/server is a symlink to /etc, the passwd of the server directory, a file
+// of the tenant, would stand in for the one of the image. The paths are read
+// through a container of the same image that mounts nothing instead, created
+// as probeName for the read, never started, and removed with its volumes once
+// the file has been read. One an earlier installation left under that name is
+// removed first.
+func (pm *Docker) imageArchive(containerID, probeName string) containerArchive {
+	return func(ctx context.Context, path string) (io.ReadCloser, error) {
+		inspected, err := pm.client.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to inspect the installation container")
+		}
+
+		image := inspected.Container.Image
+		if image == "" {
+			return nil, errors.WithMessagef(errNoImageOfContainer, "installation container %s", containerID)
+		}
+
+		if err = pm.removeImageProbe(ctx, probeName); err != nil {
+			return nil, err
+		}
+
+		probe, err := pm.client.ContainerCreate(ctx, client.ContainerCreateOptions{
+			Config:     &container.Config{Image: image, Cmd: []string{"true"}},
+			HostConfig: &container.HostConfig{NetworkMode: "none"},
+			Name:       probeName,
+		})
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to create a container of the installation image %s to read it", image)
+		}
+
+		content, readErr := readArchive(ctx, pm.containerArchive(probe.ID), path)
+
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), installCleanupTimeout)
+		defer cancel()
+
+		if err = pm.removeImageProbe(cleanupCtx, probe.ID); err != nil {
+			logger.Warn(ctx, err)
+		}
+
+		if readErr != nil {
+			return nil, readErr
+		}
+
+		return io.NopCloser(bytes.NewReader(content)), nil
+	}
+}
+
+// removeContainer removes the container nameOrID with the anonymous volumes
+// Docker created for it: the volumes its image declares where nothing is
+// mounted. force has Docker kill the container first where it still runs.
+//
+// Every container the daemon removes is gone for good: an installation
+// container, the container an installation reads its image through, and the
+// container of a game server, which the daemon removes once the server stops,
+// before it starts the server, and when the server is deleted. The daemon
+// starts no container it removed again, and the next container of the image
+// gets volumes of its own, so nothing reaches those volumes any more, and each
+// removal that kept them would leave another set of them on the node. Docker
+// removes no named volume, and nothing mounted into the container: the server
+// directory and the directories of docker_volumes stay.
+func (pm *Docker) removeContainer(ctx context.Context, nameOrID string, force bool) error {
+	_, err := pm.client.ContainerRemove(ctx, nameOrID, client.ContainerRemoveOptions{Force: force, RemoveVolumes: true})
+
+	return err
+}
+
+// removeImageProbe removes the container nameOrID that imageArchive reads the
+// image through, with its volumes. One that is not there is no failure.
+func (pm *Docker) removeImageProbe(ctx context.Context, nameOrID string) error {
+	err := pm.removeContainer(ctx, nameOrID, true)
+	if err != nil && !cerrdefs.IsNotFound(err) {
+		return errors.Wrapf(err, "failed to remove the container %s the installation image was read through", nameOrID)
+	}
+
+	return nil
+}
+
+// readArchive reads what archive answers with for path, at most
+// maxImageArchiveSize bytes: an archive that holds a larger file is cut short,
+// and its header tells the size the lookup refuses, see archivedFile.
+func readArchive(ctx context.Context, archive containerArchive, path string) ([]byte, error) {
+	stream, err := archive(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	defer stream.Close()
+
+	content, err := io.ReadAll(io.LimitReader(stream, maxImageArchiveSize))
+	if err != nil {
+		return nil, errors.Wrapf(err, "failed to read %s in the installation image", path)
+	}
+
+	return content, nil
+}
+
+// containerArchive reads paths in the container containerID through the
+// archive endpoint of the engine. Docker sends a symlink as it is, without
+// following it.
+func (pm *Docker) containerArchive(containerID string) containerArchive {
+	return func(ctx context.Context, path string) (io.ReadCloser, error) {
+		res, err := pm.client.CopyFromContainer(ctx, containerID, client.CopyFromContainerOptions{SourcePath: path})
+		if cerrdefs.IsNotFound(err) {
+			return nil, errors.Wrapf(os.ErrNotExist, "%s in the installation container", path)
+		}
+
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to read %s in the installation container", path)
+		}
+
+		return res.Content, nil
+	}
+}
+
+// runInstallContainer starts the installation container and waits for it to
+// exit, streaming its output. It returns once the stream is over, so nothing
+// writes to out behind the sweep that follows.
+func (pm *Docker) runInstallContainer(ctx context.Context, containerID string, out io.Writer) error {
+	_, _ = out.Write([]byte("Starting installation container...\n"))
+	if _, err := pm.client.ContainerStart(ctx, containerID, client.ContainerStartOptions{}); err != nil {
+		return errors.Wrap(err, "failed to start installation container")
+	}
+
+	logsCtx, stopLogs := context.WithCancel(ctx)
+	defer stopLogs()
+
 	logsDone := make(chan struct{})
 	go func() {
 		defer close(logsDone)
-		logs, logErr := pm.client.ContainerLogs(ctx, resp.ID, client.ContainerLogsOptions{
+		logs, logErr := pm.client.ContainerLogs(logsCtx, containerID, client.ContainerLogsOptions{
 			ShowStdout: true,
 			ShowStderr: true,
 			Follow:     true,
@@ -251,45 +462,36 @@ func (pm *Docker) runInstallation(
 			return
 		}
 		defer logs.Close()
-		_, _ = stdcopy.StdCopy(out, out, logs)
+		_ = copyLogFrames(out, logs)
 	}()
 
-	// 10. Wait for container to finish
-	waitResult := pm.client.ContainerWait(ctx, resp.ID, client.ContainerWaitOptions{
+	waitLogs := func() {
+		select {
+		case <-logsDone:
+		case <-time.After(installLogsTimeout):
+			stopLogs()
+			<-logsDone
+		}
+	}
+
+	waitResult := pm.client.ContainerWait(ctx, containerID, client.ContainerWaitOptions{
 		Condition: container.WaitConditionNotRunning,
 	})
-	var exitCode int64
 
 	select {
 	case err := <-waitResult.Error:
-		_, _ = pm.client.ContainerRemove(ctx, resp.ID, client.ContainerRemoveOptions{Force: true})
-		return domain.ErrorResult, errors.Wrap(err, "error waiting for installation container")
+		waitLogs()
+
+		return errors.Wrap(err, "error waiting for installation container")
 	case status := <-waitResult.Result:
-		exitCode = status.StatusCode
+		waitLogs()
+
+		if status.StatusCode != 0 {
+			return errors.Wrapf(errInstallationFailed, "exit code %d", status.StatusCode)
+		}
+
+		return nil
 	}
-
-	// Wait for logs to finish
-	<-logsDone
-
-	// 11. Remove container
-	_, _ = pm.client.ContainerRemove(ctx, resp.ID, client.ContainerRemoveOptions{Force: true})
-
-	if exitCode != 0 {
-		return domain.ErrorResult, errors.Wrapf(errInstallationFailed, "exit code %d", exitCode)
-	}
-
-	// 12. Change ownership of installed files to server user
-	uid, gid, err := pm.getUserIDs(server)
-	if err != nil {
-		return domain.ErrorResult, errors.Wrap(err, "failed to get user IDs for chown")
-	}
-	_, _ = out.Write([]byte(fmt.Sprintf("Changing ownership to %s:%s...\n", uid, gid)))
-	if err := chownRecursive(serverDir, uid, gid); err != nil {
-		return domain.ErrorResult, errors.Wrap(err, "failed to change ownership of installed files")
-	}
-
-	_, _ = out.Write([]byte("Installation completed successfully\n"))
-	return domain.SuccessResult, nil
 }
 
 func (pm *Docker) pullImage(ctx context.Context, server *domain.Server, out io.Writer) (domain.Result, error) {
@@ -328,7 +530,7 @@ func (pm *Docker) Uninstall(ctx context.Context, server *domain.Server, out io.W
 	_, _ = pm.client.ContainerStop(ctx, containerName, client.ContainerStopOptions{Timeout: &timeout})
 
 	// Remove container
-	_, err := pm.client.ContainerRemove(ctx, containerName, client.ContainerRemoveOptions{Force: true})
+	err := pm.removeContainer(ctx, containerName, true)
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return domain.ErrorResult, errors.Wrap(err, "failed to remove container")
 	}
@@ -337,7 +539,7 @@ func (pm *Docker) Uninstall(ctx context.Context, server *domain.Server, out io.W
 	legacyName := pm.legacyContainerName(server)
 	if legacyName != containerName {
 		_, _ = pm.client.ContainerStop(ctx, legacyName, client.ContainerStopOptions{Timeout: &timeout})
-		_, _ = pm.client.ContainerRemove(ctx, legacyName, client.ContainerRemoveOptions{Force: true})
+		_ = pm.removeContainer(ctx, legacyName, true)
 	}
 
 	_, _ = out.Write([]byte("Container removed successfully\n"))
@@ -354,9 +556,9 @@ func (pm *Docker) Start(ctx context.Context, server *domain.Server, out io.Write
 
 	// Remove existing container (both new XID-based and legacy UUID-based names)
 	_, _ = out.Write([]byte(fmt.Sprintf("Removing existing container %s if present...\n", containerName)))
-	_, _ = pm.client.ContainerRemove(ctx, containerName, client.ContainerRemoveOptions{Force: true})
+	_ = pm.removeContainer(ctx, containerName, true)
 	if legacyName != containerName {
-		_, _ = pm.client.ContainerRemove(ctx, legacyName, client.ContainerRemoveOptions{Force: true})
+		_ = pm.removeContainer(ctx, legacyName, true)
 	}
 
 	// Pull image if missing
@@ -423,7 +625,7 @@ func (pm *Docker) Stop(ctx context.Context, server *domain.Server, out io.Writer
 
 	// Remove container after stop
 	_, _ = out.Write([]byte("Removing container...\n"))
-	_, err = pm.client.ContainerRemove(ctx, containerName, client.ContainerRemoveOptions{})
+	err = pm.removeContainer(ctx, containerName, false)
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		logger.Warn(ctx, errors.Wrap(err, "failed to remove container"))
 	}
@@ -469,6 +671,10 @@ func (pm *Docker) Status(ctx context.Context, server *domain.Server, out io.Writ
 	return domain.ErrorResult, nil
 }
 
+// GetOutput writes the last maxLogTailLines messages of the output of the
+// container to out as they are read, see copyLogFrames. Docker cuts a line
+// into messages of at most 16 KiB, but an engine that answers in its API need
+// not: Podman 4.6 and older send a k8s-file line whole.
 func (pm *Docker) GetOutput(ctx context.Context, server *domain.Server, out io.Writer) (domain.Result, error) {
 	if err := pm.ensureClient(ctx); err != nil {
 		return domain.ErrorResult, err
@@ -488,10 +694,8 @@ func (pm *Docker) GetOutput(ctx context.Context, server *domain.Server, out io.W
 	}
 	defer logs.Close()
 
-	// Demultiplex stdout/stderr
-	_, err = stdcopy.StdCopy(out, out, logs)
-	if err != nil {
-		return domain.ErrorResult, errors.Wrap(err, "failed to copy logs")
+	if err = copyLogFrames(out, logs); err != nil {
+		return domain.ErrorResult, errors.WithMessage(err, "failed to copy logs")
 	}
 
 	return domain.SuccessResult, nil

@@ -2,8 +2,8 @@ package processmanager
 
 import (
 	"bufio"
-	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"strings"
 	"time"
@@ -16,6 +16,18 @@ import (
 	"github.com/pkg/errors"
 	"golang.org/x/sync/errgroup"
 )
+
+// attachReadTimeoutsInARow is how many reads in a row of the console of a
+// simple server may take longer than consoleCommandTimeout before an attach
+// to that console ends.
+const attachReadTimeoutsInARow = 3
+
+// consoleReadSkipped is the line an attached console of a simple server
+// streams when a read of it takes longer than consoleCommandTimeout and is
+// skipped. That is all such a read tells: get_console may not have ended by
+// then, or it may have ended and left a process behind that still holds its
+// output, see runConsoleCommand.
+const consoleReadSkipped = "\nThe console was not read within %s: it is read again\n"
 
 type Simple struct {
 	cfg              *config.Config
@@ -136,11 +148,22 @@ func (pm *Simple) Status(
 	return statusFromExitCode(int(result))
 }
 
+// GetOutput writes the end of what scripts.get_console prints to out. The
+// script runs as the user of the game server and may read what the game server
+// writes, so how much of it is read, and for how long, is bounded, see
+// runConsoleCommand.
 func (pm *Simple) GetOutput(
 	ctx context.Context, server *domain.Server, out io.Writer,
 ) (domain.Result, error) {
-	// The console is read with the plain executor: the detailed one prefixes the
-	// command line and appends the exit code, which would pollute the output.
+	return readConsoleCommand(ctx, server, out, pm.getConsole)
+}
+
+// getConsole runs scripts.get_console with the plain executor: the detailed
+// one prefixes the command line and appends the exit code, which would pollute
+// the output.
+func (pm *Simple) getConsole(
+	ctx context.Context, server *domain.Server, out io.Writer,
+) (domain.Result, error) {
 	return pm.execCommandWith(ctx, pm.executor, server, pm.cfg.Scripts.GetConsole, "", out)
 }
 
@@ -197,11 +220,29 @@ func (pm *Simple) executeOptions(server *domain.Server) (contracts.ExecutorOptio
 		return contracts.ExecutorOptions{}, errors.WithMessage(err, "failed to build server environment")
 	}
 
-	return contracts.ExecutorOptions{
+	options := contracts.ExecutorOptions{
 		WorkDir:         workDir,
 		FallbackWorkDir: pm.cfg.WorkDir(),
 		Env:             env,
-	}, nil
+		SearchWorkDir:   true,
+	}
+
+	// Every command here runs what the game server ships or what its tenant
+	// sends to the console, so it runs as the user of the server, as under
+	// tmux. On a root daemon it ran as root before, and so did every file the
+	// tenant put in the server directory. A server without a user runs as the
+	// daemon, as under tmux, and a daemon that is not root cannot switch users.
+	if geteuid() == 0 && server.User() != "" {
+		u, err := serverUser(server)
+		if err != nil {
+			return contracts.ExecutorOptions{}, err
+		}
+
+		options.UID = u.Uid
+		options.GID = u.Gid
+	}
+
+	return options, nil
 }
 
 func (pm *Simple) Attach(
@@ -247,32 +288,7 @@ func (pm *Simple) Attach(
 	})
 
 	g.Go(func() error {
-		var prevLen int
-		ticker := time.NewTicker(200 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-gctx.Done():
-				return nil
-			case <-ticker.C:
-				var buf bytes.Buffer
-				_, getErr := pm.GetOutput(gctx, server, &buf)
-				if getErr != nil {
-					if errors.Is(getErr, context.Canceled) {
-						return nil
-					}
-					return errors.WithMessage(getErr, "failed to get output")
-				}
-				if buf.Len() > prevLen {
-					if _, writeErr := out.Write(buf.Bytes()[prevLen:]); writeErr != nil {
-						return errors.WithMessage(writeErr, "failed to write output")
-					}
-					prevLen = buf.Len()
-				} else if buf.Len() < prevLen {
-					prevLen = buf.Len()
-				}
-			}
-		}
+		return pm.streamConsole(gctx, server, out)
 	})
 
 	g.Go(func() error {
@@ -297,6 +313,75 @@ func (pm *Simple) Attach(
 	}
 
 	return nil
+}
+
+// streamConsole streams the console of server to out for an attach to it. It
+// reads the console every 200 ms, until ctx ends or the console can no longer
+// be streamed.
+//
+// Each read streams what get_console printed beyond what it printed at the
+// read before. That is told by how much it printed: only the end of it is
+// kept, whose length stops growing once the console is longer than that.
+//
+// A read that takes longer than consoleCommandTimeout is skipped, and the next
+// read that ends in time streams what the console printed meanwhile. The
+// console says so once, until a read ends in time again. Before reads had a
+// time bound, a get_console that is slow now and then, as one that asks a game
+// server busy with a map change over RCON can be, only held the attach up, so
+// such a read does not end the attach now either. attachReadTimeoutsInARow
+// such reads in a row do end it, with the reason, so that a get_console that
+// never ends does not keep the panel attached to a console that shows nothing.
+func (pm *Simple) streamConsole(ctx context.Context, server *domain.Server, out io.Writer) error {
+	var (
+		printed  int64
+		cut      bool
+		timeouts int
+	)
+
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+
+		console, _, err := runConsoleCommand(ctx, server, pm.getConsole)
+
+		switch {
+		case err == nil:
+		case errors.Is(err, context.Canceled):
+			return nil
+		case ctx.Err() != nil || !errors.Is(err, context.DeadlineExceeded):
+			return errors.WithMessage(err, "failed to get output")
+		default:
+			timeouts++
+
+			if timeouts == attachReadTimeoutsInARow {
+				return errors.WithMessagef(err, "failed to get output in %d reads in a row", timeouts)
+			}
+
+			if timeouts == 1 {
+				_, err = fmt.Fprintf(out, consoleReadSkipped, consoleCommandTimeout)
+				if err != nil {
+					return errors.WithMessage(err, "failed to write output")
+				}
+			}
+
+			continue
+		}
+
+		timeouts = 0
+
+		err = console.writeAfter(out, printed, cut)
+		if err != nil {
+			return errors.WithMessage(err, "failed to write output")
+		}
+
+		printed, cut = console.printed, console.cut
+	}
 }
 
 func (pm *Simple) HasOwnInstallation(_ *domain.Server) bool {

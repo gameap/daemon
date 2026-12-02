@@ -12,6 +12,7 @@ import (
 	rardecode "github.com/nwaples/rardecode/v2"
 	"github.com/pkg/errors"
 
+	"github.com/gameap/daemon/internal/app/fsutil"
 	pb "github.com/gameap/gameap/pkg/proto"
 )
 
@@ -50,12 +51,12 @@ func extractEntries(
 func extractZip(ctx context.Context, archiveFile *os.File, s *sink) error {
 	info, err := archiveFile.Stat()
 	if err != nil {
-		return errors.Wrap(err, "failed to stat archive")
+		return fromSource(errors.Wrap(err, "failed to stat archive"))
 	}
 
 	zr, err := zip.NewReader(archiveFile, info.Size())
 	if err != nil {
-		return errors.Wrap(err, "failed to read zip archive")
+		return fromSource(errors.Wrap(err, "failed to read zip archive"))
 	}
 
 	if err := s.acc.checkEntryCount(len(zr.File)); err != nil {
@@ -69,7 +70,7 @@ func extractZip(ctx context.Context, archiveFile *os.File, s *sink) error {
 
 		switch mode := f.Mode(); {
 		case f.FileInfo().IsDir():
-			if err := s.putDir(f.Name, mode); err != nil {
+			if err := s.putDir(f.Name, mode, entryTimes{}); err != nil {
 				return err
 			}
 		case mode&os.ModeSymlink != 0:
@@ -79,10 +80,10 @@ func extractZip(ctx context.Context, archiveFile *os.File, s *sink) error {
 		default:
 			rc, err := f.Open()
 			if err != nil {
-				return errors.Wrapf(err, "failed to open zip entry %q", f.Name)
+				return fromSource(errors.Wrapf(err, "failed to open zip entry %q", f.Name))
 			}
 
-			err = s.putFile(f.Name, mode, rc)
+			err = s.putFile(f.Name, mode, entryTimes{}, rc)
 			_ = rc.Close()
 
 			if err != nil {
@@ -101,10 +102,10 @@ func putSymlinkFrom(r io.Reader, name string, s *sink) error {
 	// silently becoming a truncated link.
 	target, err := io.ReadAll(io.LimitReader(r, maxLinkTargetBytes+1))
 	if err != nil {
-		return errors.Wrapf(err, "failed to read symlink entry %q", name)
+		return fromSource(errors.Wrapf(err, "failed to read symlink entry %q", name))
 	}
 	if len(target) > maxLinkTargetBytes {
-		return errors.Errorf("symlink entry %q exceeds the %d byte target limit", name, maxLinkTargetBytes)
+		return fromSource(errors.Errorf("symlink entry %q exceeds the %d byte target limit", name, maxLinkTargetBytes))
 	}
 
 	return s.putSymlink(name, string(target))
@@ -113,7 +114,7 @@ func putSymlinkFrom(r io.Reader, name string, s *sink) error {
 func extractZipSymlink(f *zip.File, s *sink) error {
 	rc, err := f.Open()
 	if err != nil {
-		return errors.Wrapf(err, "failed to open zip entry %q", f.Name)
+		return fromSource(errors.Wrapf(err, "failed to open zip entry %q", f.Name))
 	}
 	defer rc.Close()
 
@@ -123,11 +124,12 @@ func extractZipSymlink(f *zip.File, s *sink) error {
 func extractTar(ctx context.Context, archiveFile *os.File, comp compression, s *sink) error {
 	stream, err := decompressReader(archiveFile, comp)
 	if err != nil {
-		return err
+		return fromSource(err)
 	}
 	defer stream.Close()
 
 	tr := tar.NewReader(stream)
+	s.stored = make(map[string]fileKey)
 
 	for {
 		hdr, err := tr.Next()
@@ -135,7 +137,7 @@ func extractTar(ctx context.Context, archiveFile *os.File, comp compression, s *
 			return nil
 		}
 		if err != nil {
-			return errors.Wrap(err, "failed to read tar archive")
+			return fromSource(errors.Wrap(err, "failed to read tar archive"))
 		}
 
 		if err := ctx.Err(); err != nil {
@@ -144,7 +146,7 @@ func extractTar(ctx context.Context, archiveFile *os.File, comp compression, s *
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := s.putDir(hdr.Name, hdr.FileInfo().Mode()); err != nil {
+			if err := s.putDir(hdr.Name, hdr.FileInfo().Mode(), tarTimes(hdr)); err != nil {
 				return err
 			}
 		case tar.TypeSymlink:
@@ -152,7 +154,7 @@ func extractTar(ctx context.Context, archiveFile *os.File, comp compression, s *
 				return err
 			}
 		case tar.TypeReg, tar.TypeRegA, tar.TypeCont, tar.TypeGNUSparse:
-			if err := s.putFile(hdr.Name, hdr.FileInfo().Mode(), tr); err != nil {
+			if err := s.putFile(hdr.Name, hdr.FileInfo().Mode(), tarTimes(hdr), tr); err != nil {
 				return err
 			}
 		case tar.TypeLink:
@@ -165,6 +167,12 @@ func extractTar(ctx context.Context, archiveFile *os.File, comp compression, s *
 	}
 }
 
+// tarTimes are the times a tar header records. The access time is recorded by
+// the PAX and GNU formats alone, and left as it is where it is not.
+func tarTimes(hdr *tar.Header) entryTimes {
+	return recordedTimes(hdr.AccessTime, hdr.ModTime)
+}
+
 // extractTarHardlink materializes a hardlink entry as a copy of the already
 // extracted link target.
 func extractTarHardlink(hdr *tar.Header, s *sink) error {
@@ -173,16 +181,48 @@ func extractTarHardlink(hdr *tar.Header, s *sink) error {
 		return err
 	}
 	if !ok {
-		return errors.Errorf("hardlink entry %q has an empty target", hdr.Name)
+		return fromSource(errors.Errorf("hardlink entry %q has an empty target", hdr.Name))
 	}
 
-	src, err := s.root.Open(target)
+	// The target is a file the archive stored before, and has to be found as
+	// such. Whoever owns the destination can put a link in its place or on
+	// the way to it, a FIFO that would hold the run up, or, as long as
+	// fs.protected_hardlinks is off, a hard link to any file of the node,
+	// which the entry would copy into the destination for them to read.
+	src, err := fsutil.OpenInRootNoSymlinks(s.root, target)
 	if err != nil {
-		return errors.Wrapf(err, "failed to open hardlink target %q", hdr.Linkname)
+		// The target was left out along with the other entries below a link
+		// of the destination, and so is the entry that would copy it.
+		if s.leaveOut(s.linkOnTheWay(path.Dir(target))) {
+			return nil
+		}
+
+		return errors.WithMessagef(err, "failed to open hardlink target %q", hdr.Linkname)
 	}
 	defer src.Close()
 
-	return s.putFile(hdr.Name, hdr.FileInfo().Mode(), src)
+	info, err := src.Stat()
+	if err != nil {
+		return errors.Wrapf(err, "failed to stat hardlink target %q", hdr.Linkname)
+	}
+
+	if hardLinked(info) {
+		return errors.Errorf(
+			"hardlink target %q has more names than one, it may be a hard link to a file of the node", hdr.Linkname,
+		)
+	}
+
+	// What is not the file the run stored under the name, the tenant's own
+	// above all, is copied only when it would be read for the tenant. The
+	// name of a file of the node the tenant gave it is the only one left of
+	// that file once the node puts a new file in place of its own.
+	if key, ok := keyOf(info); !ok || key != s.stored[s.physicalEntry(target)] {
+		if err := fsutil.CheckOwnFile(s.root, s.tenant, info, target); err != nil {
+			return errors.WithMessagef(err, "failed to copy hardlink target %q", hdr.Linkname)
+		}
+	}
+
+	return s.putFile(hdr.Name, hdr.FileInfo().Mode(), tarTimes(hdr), src)
 }
 
 // extractSingle handles the gz/bz2/xz/zstd formats: the whole stream is one
@@ -190,24 +230,24 @@ func extractTarHardlink(hdr *tar.Header, s *sink) error {
 func extractSingle(archiveFile *os.File, archiveRel string, format pb.ArchiveFormat, s *sink) error {
 	stream, err := decompressReader(archiveFile, singleCompression(format))
 	if err != nil {
-		return err
+		return fromSource(err)
 	}
 	defer stream.Close()
 
 	name := singleOutputName(path.Base(archiveRel), format)
 
-	return s.putFile(name, 0, stream)
+	return s.putFile(name, 0, entryTimes{}, stream)
 }
 
 func extract7z(ctx context.Context, archiveFile *os.File, s *sink) error {
 	info, err := archiveFile.Stat()
 	if err != nil {
-		return errors.Wrap(err, "failed to stat archive")
+		return fromSource(errors.Wrap(err, "failed to stat archive"))
 	}
 
 	zr, err := sevenzip.NewReader(archiveFile, info.Size())
 	if err != nil {
-		return wrapArchiveReadErr(err, "7z")
+		return fromSource(wrapArchiveReadErr(err, "7z"))
 	}
 
 	if err := s.acc.checkEntryCount(len(zr.File)); err != nil {
@@ -220,7 +260,7 @@ func extract7z(ctx context.Context, archiveFile *os.File, s *sink) error {
 		}
 
 		if f.FileInfo().IsDir() {
-			if err := s.putDir(f.Name, f.Mode()); err != nil {
+			if err := s.putDir(f.Name, f.Mode(), entryTimes{}); err != nil {
 				return err
 			}
 
@@ -232,7 +272,7 @@ func extract7z(ctx context.Context, archiveFile *os.File, s *sink) error {
 			// data is encrypted, so "password required" first surfaces here and
 			// still has to reach the API as ErrArchiveEncrypted.
 			if encrypted7z(err) {
-				return errors.Wrap(ErrArchiveEncrypted, "7z archive")
+				return fromSource(errors.Wrap(ErrArchiveEncrypted, "7z archive"))
 			}
 
 			return err
@@ -245,7 +285,7 @@ func extract7z(ctx context.Context, archiveFile *os.File, s *sink) error {
 func extract7zEntry(f *sevenzip.File, s *sink) error {
 	rc, err := f.Open()
 	if err != nil {
-		return errors.Wrapf(err, "failed to open 7z entry %q", f.Name)
+		return fromSource(errors.Wrapf(err, "failed to open 7z entry %q", f.Name))
 	}
 	defer rc.Close()
 
@@ -255,13 +295,13 @@ func extract7zEntry(f *sevenzip.File, s *sink) error {
 		return putSymlinkFrom(rc, f.Name, s)
 	}
 
-	return s.putFile(f.Name, f.Mode(), rc)
+	return s.putFile(f.Name, f.Mode(), entryTimes{}, rc)
 }
 
 func extractRar(ctx context.Context, archiveFile *os.File, s *sink) error {
 	rr, err := rardecode.NewReader(archiveFile, rardecode.MaxDictionarySize(maxRarDictBytes))
 	if err != nil {
-		return wrapArchiveReadErr(err, "rar")
+		return fromSource(wrapArchiveReadErr(err, "rar"))
 	}
 
 	for {
@@ -270,7 +310,7 @@ func extractRar(ctx context.Context, archiveFile *os.File, s *sink) error {
 			return nil
 		}
 		if err != nil {
-			return wrapArchiveReadErr(err, "rar")
+			return fromSource(wrapArchiveReadErr(err, "rar"))
 		}
 
 		if err := ctx.Err(); err != nil {
@@ -278,7 +318,7 @@ func extractRar(ctx context.Context, archiveFile *os.File, s *sink) error {
 		}
 
 		if hdr.IsDir {
-			if err := s.putDir(hdr.Name, hdr.Mode()); err != nil {
+			if err := s.putDir(hdr.Name, hdr.Mode(), entryTimes{}); err != nil {
 				return err
 			}
 
@@ -295,7 +335,7 @@ func extractRar(ctx context.Context, archiveFile *os.File, s *sink) error {
 
 		// The rar reader is sequential: putFile consumes the current entry
 		// body (or drains it when the entry is skipped).
-		if err := s.putFile(hdr.Name, hdr.Mode(), rr); err != nil {
+		if err := s.putFile(hdr.Name, hdr.Mode(), entryTimes{}, rr); err != nil {
 			return err
 		}
 	}

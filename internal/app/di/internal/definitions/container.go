@@ -46,9 +46,15 @@ func CreateServerCommandFactory(ctx context.Context, c Container) *gameservercom
 }
 
 // serverDirBoundaries makes the directory of every game server the daemon
-// knows a boundary for whatever is opened inside the work directory.
+// knows a boundary for whatever is opened inside the work directory, and has
+// the directories the node keeps for itself refused as the directory of a game
+// server, for the installation by a process manager as well.
 func serverDirBoundaries(ctx context.Context, c Container) []fsutil.ConfineOption {
 	serverRepo := c.Repositories().ServerRepository(ctx).(*repositories.ServerRepository)
+	cfg := c.Cfg(ctx)
 
-	return []fsutil.ConfineOption{fsutil.WithServerDirs(serverRepo)}
+	return []fsutil.ConfineOption{
+		fsutil.WithServerDirs(serverRepo),
+		fsutil.WithReservedDirs(cfg.SteamCMDPath, cfg.ToolsPath),
+	}
 }

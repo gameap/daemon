@@ -13,6 +13,22 @@ func CreateGameStore() *grpcclient.GameStore {
 	return grpcclient.NewGameStore()
 }
 
+// FileManagerBoundaries returns what confines the requests of the file
+// manager, its transfers and its archives: the directory of every game server
+// the daemon knows, each a boundary made for the user the game server runs as
+// (see fsutil.WithServerTenants), and the directories the node keeps for
+// itself, which a symlink in place of the directory of a game server may not
+// lead to.
+func FileManagerBoundaries(ctx context.Context, c Container) []fsutil.ConfineOption {
+	serverRepo := c.Repositories().ServerRepository(ctx).(*repositories.ServerRepository)
+	cfg := c.Cfg(ctx)
+
+	return []fsutil.ConfineOption{
+		fsutil.WithServerTenants(serverRepo),
+		fsutil.WithReservedDirs(cfg.SteamCMDPath, cfg.ToolsPath),
+	}
+}
+
 func CreateGatewayClient(ctx context.Context, c Container, gameStore *grpcclient.GameStore) *grpcclient.GatewayClient {
 	cfg := c.Cfg(ctx)
 
@@ -29,7 +45,7 @@ func CreateGatewayClient(ctx context.Context, c Container, gameStore *grpcclient
 		cfg.WorkPath,
 	)
 
-	fileHandler := grpcclient.NewGRPCFileHandler(cfg.WorkPath, fsutil.WithServerDirs(serverRepo))
+	fileHandler := grpcclient.NewGRPCFileHandler(cfg.WorkPath, FileManagerBoundaries(ctx, c)...)
 
 	serverHandler := grpcclient.NewGRPCServerHandler(
 		serverRepo,
@@ -70,12 +86,12 @@ func CreateConnectionManager(
 		fileTransferClient,
 		client,
 		4,
-		fsutil.WithServerDirs(serverRepo),
+		FileManagerBoundaries(ctx, c)...,
 	)
 	client.SetTransferHandler(transferHandler)
 
 	// 0 selects the handler's own default concurrency.
-	archiveHandler := grpcclient.NewGRPCArchiveHandler(cfg.WorkPath, client, 0, fsutil.WithServerDirs(serverRepo))
+	archiveHandler := grpcclient.NewGRPCArchiveHandler(cfg.WorkPath, client, 0, FileManagerBoundaries(ctx, c)...)
 	client.SetArchiveHandler(archiveHandler)
 
 	attachHandler := grpcclient.NewGRPCAttachHandler(

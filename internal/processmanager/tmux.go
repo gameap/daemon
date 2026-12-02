@@ -187,7 +187,17 @@ func (pm *Tmux) Status(
 	return statusFromExitCode(result)
 }
 
+// GetOutput writes the visible part of the pane of the game server to out, or
+// its end. The tmux server that prints it runs as the user of the game server,
+// so how much of it is read, and for how long, is bounded, see
+// runConsoleCommand.
 func (pm *Tmux) GetOutput(
+	ctx context.Context, server *domain.Server, out io.Writer,
+) (domain.Result, error) {
+	return readConsoleCommand(ctx, server, out, pm.capturePane)
+}
+
+func (pm *Tmux) capturePane(
 	ctx context.Context, server *domain.Server, out io.Writer,
 ) (domain.Result, error) {
 	options, err := pm.executeOptions(server)
@@ -262,12 +272,15 @@ func (pm *Tmux) makeTmuxInitialSession(ctx context.Context, server *domain.Serve
 		runAsUser = currentUser.Username
 	}
 
+	// su runs as root, so it is looked up in PATH alone and must be root's
+	// own (see components.ExecWithWriterArgs), and it starts in / rather than
+	// in the temporary directory, which every user of the host writes to.
 	result, err = pm.detailedExecutor.ExecWithWriterArgs(
 		ctx,
 		[]string{"su", runAsUser, "-c", "tmux new -d -s gameap"},
 		out,
 		contracts.ExecutorOptions{
-			WorkDir: os.TempDir(),
+			WorkDir: "/",
 		},
 	)
 
@@ -283,19 +296,9 @@ func (pm *Tmux) makeTmuxInitialSession(ctx context.Context, server *domain.Serve
 }
 
 func (pm *Tmux) executeOptions(server *domain.Server) (contracts.ExecutorOptions, error) {
-	var systemUser *user.User
-	var err error
-
-	if server.User() != "" {
-		systemUser, err = user.Lookup(server.User())
-		if err != nil {
-			return contracts.ExecutorOptions{}, errors.WithMessagef(err, "failed to lookup user %s", server.User())
-		}
-	} else {
-		systemUser, err = user.Current()
-		if err != nil {
-			return contracts.ExecutorOptions{}, errors.WithMessage(err, "failed to get current user")
-		}
+	systemUser, err := serverUser(server)
+	if err != nil {
+		return contracts.ExecutorOptions{}, err
 	}
 
 	workDir, err := server.ProcessWorkDir(pm.cfg)
@@ -350,17 +353,19 @@ func (pm *Tmux) resolveSessionName(
 		return name
 	}
 
-	_, exitCode, _ := pm.detailedExecutor.Exec(
-		ctx, fmt.Sprintf(`tmux has-session -t %s`, name), options,
+	// Only the exit code of a probe counts. What it prints comes from the tmux
+	// server, which runs as the user of the game server, and is not kept.
+	exitCode, err := pm.detailedExecutor.ExecWithWriter(
+		ctx, fmt.Sprintf(`tmux has-session -t %s`, name), io.Discard, options,
 	)
-	if exitCode == 0 {
+	if err == nil && exitCode == 0 {
 		return name
 	}
 
-	_, exitCode, _ = pm.detailedExecutor.Exec(
-		ctx, fmt.Sprintf(`tmux has-session -t %s`, legacyName), options,
+	exitCode, err = pm.detailedExecutor.ExecWithWriter(
+		ctx, fmt.Sprintf(`tmux has-session -t %s`, legacyName), io.Discard, options,
 	)
-	if exitCode == 0 {
+	if err == nil && exitCode == 0 {
 		return legacyName
 	}
 
@@ -393,10 +398,17 @@ func (pm *Tmux) Attach(
 	}
 	pipePath := pipeFile.Name()
 
-	if err := os.Chmod(pipePath, 0666); err != nil {
+	// The tmux server runs `cat >> pipePath` as the user the commands here run
+	// as. The file keeps the permissions 0600 CreateTemp gives it, and goes to
+	// that user through its descriptor. It used to be made 0666 by its name:
+	// every user of the host could read the console from it and put lines of
+	// their own in front of the panel, and in a temporary directory that
+	// others can write to, the chmod would follow a link put in its place.
+	if err := giveToUser(pipeFile, options.UID, options.GID); err != nil {
 		_ = pipeFile.Close()
 		_ = os.Remove(pipePath)
-		return errors.WithMessage(err, "failed to chmod pipe file")
+
+		return errors.WithMessage(err, "failed to give the pipe file to the user of the server")
 	}
 
 	_, err = pm.detailedExecutor.ExecWithWriter(

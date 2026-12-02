@@ -8,4 +8,5 @@ Start-Sleep -Seconds 2
 
 echo "Server started"
 
-Start-Sleep -Seconds 1
+# Still running when the test cancels the start, as run2.sh is.
+Start-Sleep -Seconds 30

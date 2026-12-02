@@ -11,6 +11,7 @@ import (
 	"github.com/gameap/daemon/internal/app/components"
 	"github.com/gameap/daemon/internal/app/config"
 	"github.com/gameap/daemon/internal/app/domain"
+	"github.com/gameap/daemon/internal/app/fsutil"
 	gameservercommands "github.com/gameap/daemon/internal/app/game_server_commands"
 	"github.com/gameap/daemon/internal/processmanager"
 	"github.com/gameap/daemon/test/mocks"
@@ -18,9 +19,38 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// givenSimpleServerWorkPath returns a work path of the test's own with the
+// scripts of test/servers/simple in its server directory. A daemon that runs as
+// root starts them as the user of the server, who may not get into the
+// checkout: home directories are 0750 on Ubuntu.
+func givenSimpleServerWorkPath(t *testing.T) string {
+	t.Helper()
+
+	workPath := t.TempDir()
+	require.NoError(t, fsutil.Copy(
+		"../../../test/servers/simple/", filepath.Join(workPath, "simple"), fsutil.CopyOptions{},
+	))
+	openWorkPathToServerUser(t, workPath)
+
+	return workPath
+}
+
+// openWorkPathToServerUser lets the user of the server through a work path made
+// by t.TempDir, which is root's alone when the tests run as root.
+func openWorkPathToServerUser(t *testing.T, workPath string) {
+	t.Helper()
+
+	if os.Geteuid() != 0 {
+		return
+	}
+
+	require.NoError(t, os.Chmod(filepath.Dir(workPath), 0o755))
+	require.NoError(t, os.Chmod(workPath, 0o755))
+}
+
 func TestStartServer(t *testing.T) {
 	cfg := &config.Config{
-		WorkPath: "../../../test/servers",
+		WorkPath: givenSimpleServerWorkPath(t),
 		Scripts: config.Scripts{
 			Start: "{command}",
 		},
@@ -45,7 +75,7 @@ func TestStartServer(t *testing.T) {
 func TestStartServer_ReadOutput(t *testing.T) {
 	// Arrange
 	cfg := &config.Config{
-		WorkPath: "../../../test/servers",
+		WorkPath: givenSimpleServerWorkPath(t),
 		Scripts: config.Scripts{
 			Start: "{command}",
 			Stop:  "{command}",
@@ -60,12 +90,11 @@ func TestStartServer_ReadOutput(t *testing.T) {
 	server := givenServerWithStartCommand(t, startCommand)
 	ctx, cancel := context.WithCancel(context.Background())
 	startServerCommand := givenCommandFactory(t, cfg).LoadServerCommand(domain.Start, server)
+	// The start runs until the cancel below. Its error is checked by the test
+	// itself: a call to t from the goroutine panics once the test has returned.
+	executed := make(chan error, 1)
 	go func() {
-		err := startServerCommand.Execute(ctx, server)
-		if err != nil {
-			t.Error(err)
-			return
-		}
+		executed <- startServerCommand.Execute(ctx, server)
 	}()
 	time.Sleep(1 * time.Second)
 
@@ -87,6 +116,15 @@ func TestStartServer_ReadOutput(t *testing.T) {
 	assert.NotContains(t, string(out), "Loading configuration...")
 
 	cancel()
+
+	// The executor reads the output of a killed command for up to 10 s more
+	// while a process the script left behind still holds it.
+	select {
+	case err := <-executed:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the start has not returned within 30 s of its cancel")
+	}
 }
 
 func givenCommandFactory(t *testing.T, cfg *config.Config) *gameservercommands.ServerCommandFactory {
@@ -205,6 +243,7 @@ func TestStartServer_RunsInWorkDir(t *testing.T) {
 	workPath := t.TempDir()
 	subDir := filepath.Join(workPath, "simple", "sub")
 	require.NoError(t, os.MkdirAll(subDir, 0o755))
+	openWorkPathToServerUser(t, workPath)
 
 	var startCommand string
 	if runtime.GOOS == "windows" {

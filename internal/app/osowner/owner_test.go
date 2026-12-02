@@ -276,3 +276,25 @@ func TestApplyGroupSharedRecursiveInRoot_SetsSetgidAndGroupBitsWhenRoot(t *testi
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o060), fileInfo.Mode().Perm()&0o060, "file must be group rw")
 }
+
+func TestResolved_WithoutAUserIsReturnedAsItIs(t *testing.T) {
+	opts := Options{UID: 1000, GID: 1000}
+
+	got, err := Resolved(opts)
+
+	require.NoError(t, err)
+	assert.Equal(t, opts, got)
+}
+
+func TestResolved_NonRootDaemonLooksNobodyUp(t *testing.T) {
+	if isRootUser() {
+		t.Skip("requires a daemon that does not run as root")
+	}
+
+	opts := Options{User: "nonexistentuser_4j2k9c"}
+
+	got, err := Resolved(opts)
+
+	require.NoError(t, err, "non-root daemon must not even attempt user.Lookup")
+	assert.Equal(t, opts, got)
+}

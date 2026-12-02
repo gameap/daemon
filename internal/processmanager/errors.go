@@ -18,6 +18,9 @@ var (
 	ErrUserMismatch          = errors.New(
 		"server user does not match daemon user (required for systemctl --user mode)",
 	)
+	ErrUnitControlCharacter = errors.New("control character in a value of a systemd unit")
+	ErrConsoleFileRefused   = errors.New("refusing to use the console file")
+	ErrDaemonReloadFailed   = errors.New("systemd did not load the units anew")
 
 	ErrProcessSnapshotMalformed = errors.New("malformed process list")
 	ErrProcessSnapshotTooLarge  = errors.New("process list does not fit the buffer")

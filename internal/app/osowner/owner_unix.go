@@ -3,68 +3,16 @@
 package osowner
 
 import (
-	"io/fs"
 	"os"
-	"os/user"
-
-	log "github.com/sirupsen/logrus"
 )
 
+// isRootUser tells by the effective uid, which is what changing owners takes,
+// and not by the name of the user: a uid 0 account may go by another name, and
+// the lookup of the name may fail.
 func isRootUser() bool {
-	currentUser, err := user.Current()
-	if err != nil {
-		log.Error("Failed to check current user")
-
-		return false
-	}
-
-	return currentUser.Username == "root"
+	return os.Geteuid() == 0
 }
 
 func lchown(path string, uid, gid int) error {
 	return os.Lchown(path, uid, gid)
-}
-
-func lchownInRoot(root *os.Root, name string, uid, gid int) error {
-	return root.Lchown(name, uid, gid)
-}
-
-func chownTree(root *os.Root, uid, gid int) error {
-	return fs.WalkDir(root.FS(), ".", func(name string, _ fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-
-		return root.Lchown(name, uid, gid)
-	})
-}
-
-func groupShareTree(root *os.Root, gid int) error {
-	return fs.WalkDir(root.FS(), ".", func(name string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-
-		if d.Type()&fs.ModeSymlink != 0 {
-			return root.Lchown(name, -1, gid)
-		}
-
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-
-		mode := info.Mode()
-		if d.IsDir() {
-			mode |= os.ModeSetgid | 0o070
-		} else {
-			mode |= 0o060
-		}
-
-		if err = root.Chmod(name, mode); err != nil {
-			return err
-		}
-
-		return root.Lchown(name, -1, gid)
-	})
 }

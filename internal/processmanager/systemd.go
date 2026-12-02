@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/gameap/daemon/internal/app/config"
 	"github.com/gameap/daemon/internal/app/contracts"
@@ -25,9 +26,13 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+// systemdServicesDir is the directory the units of the system scope are
+// written to, a variable so that tests can load the process manager with units
+// of their own.
+var systemdServicesDir = "/etc/systemd/system"
+
 const (
 	systemdFilesDir        = ".systemd-services"
-	systemdServicesDir     = "/etc/systemd/system"
 	systemdUserUnitSubpath = ".config/systemd/user"
 	servicePrefix          = "gameap-server-"
 
@@ -41,6 +46,10 @@ const (
 
 	stopTickerInterval = 500 * time.Millisecond
 	stopTimeout        = 1 * time.Minute
+
+	// logLookInterval is how often an attach that has read all of the console
+	// log looks whether a new log has taken its place.
+	logLookInterval = time.Second
 
 	// Restart pacing written into generated units. Seconds, because that is the
 	// unit systemd assumes for a bare number.
@@ -288,28 +297,11 @@ func (pm *SystemD) Start(ctx context.Context, server *domain.Server, out io.Writ
 		_ = os.Remove(pm.legacySocketFile(server))
 	}
 
-	logFile := pm.logFile(server)
-	_, err := os.Stat(logFile)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return domain.ErrorResult, errors.Wrap(err, "failed to stat log file")
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		err = os.MkdirAll(filepath.Dir(logFile), 0755)
-		if err != nil {
-			return domain.ErrorResult, errors.Wrap(err, "failed to create directory")
-		}
+	if err := pm.resetLog(ctx, server); err != nil {
+		return domain.ErrorResult, errors.WithMessage(err, "failed to reset the console log")
 	}
 
-	f, err := os.Create(logFile)
-	if err != nil {
-		return domain.ErrorResult, errors.Wrap(err, "failed to create file")
-	}
-	err = f.Close()
-	if err != nil {
-		return domain.ErrorResult, errors.Wrap(err, "failed to close file")
-	}
-
-	if err = pm.resetStdin(ctx, server, out); err != nil {
+	if err := pm.resetStdin(ctx, server, out); err != nil {
 		return domain.ErrorResult, errors.WithMessage(err, "failed to reset stdin FIFO")
 	}
 
@@ -356,12 +348,7 @@ func (pm *SystemD) resetStdin(ctx context.Context, server *domain.Server, out io
 		}
 	}
 
-	err = os.Remove(pm.stdinFile(server))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return errors.Wrapf(err, "failed to remove stdin FIFO %s", pm.stdinFile(server))
-	}
-
-	return nil
+	return pm.removeStdin(ctx, server)
 }
 
 func (pm *SystemD) Stop(ctx context.Context, server *domain.Server, out io.Writer) (domain.Result, error) {
@@ -454,12 +441,40 @@ func (pm *SystemD) command(
 		}
 	}
 
+	// systemd does not create the directory of the log it appends to: the
+	// service would fail to start without it.
+	if !pm.isUserScope() {
+		if _, err := pm.consoleDir(); err != nil {
+			return domain.ErrorResult, err
+		}
+	}
+
+	// Whether the unit written below runs the game server as the same user as
+	// the unit it replaces, see renewLogForTheUnit.
+	sameUser := true
+	if command == "start" && !pm.isUserScope() {
+		sameUser = pm.unitRunsAs(server)
+	}
+
 	err := pm.makeService(ctx, server, out)
 	if err != nil {
 		return domain.ErrorResult, errors.WithMessagef(err, "failed to make service for server %d", server.ID())
 	}
 
-	if _, err := os.Stat(pm.socketFile(server)); errors.Is(err, os.ErrNotExist) {
+	serviceName := pm.serviceName(server)
+	socketName := pm.socketName(server)
+
+	s, err := pm.status(ctx, socketName, out)
+	if err != nil {
+		return domain.ErrorResult, errors.WithMessage(err, "failed to get status")
+	}
+
+	// The socket unit is written only while it does not listen. On the
+	// daemon-reload that follows, systemd drops the FIFO of a listening socket
+	// whose ListenFIFO= changed, and the service would then start without its
+	// standard input and fail. A socket an older daemon wrote keeps its FIFO in
+	// the work directory until the next start, which stops the socket first.
+	if s != domain.SuccessResult {
 		err := pm.makeSocket(ctx, server)
 		if err != nil {
 			return domain.ErrorResult, errors.WithMessage(err, "failed to make socket")
@@ -469,14 +484,6 @@ func (pm *SystemD) command(
 	err = pm.daemonReload(ctx)
 	if err != nil {
 		return domain.ErrorResult, errors.WithMessage(err, "failed to daemon-reload")
-	}
-
-	serviceName := pm.serviceName(server)
-	socketName := pm.socketName(server)
-
-	s, err := pm.status(ctx, socketName, out)
-	if err != nil {
-		return domain.ErrorResult, errors.WithMessage(err, "failed to get status")
 	}
 
 	if s != domain.SuccessResult {
@@ -501,6 +508,28 @@ func (pm *SystemD) command(
 		logger.WithError(ctx, err).Debug("failed to reset unit failure state")
 	}
 
+	// A restart gets a new log as a start does, see newLog: systemd opens the
+	// log anew for the game server it restarts, and the log of the previous run
+	// may belong to the user the game server ran as before. A start of a
+	// running service gets one when its units now run the game server as
+	// another user, see renewLogForTheUnit. The log is made once the units are
+	// loaded, so that any start systemd makes on its own from then on runs as
+	// the user the new log is given to.
+	if !pm.isUserScope() {
+		var logErr error
+
+		switch command {
+		case "restart":
+			logErr = pm.newLog(ctx, server)
+		case "start":
+			logErr = pm.renewLogForTheUnit(ctx, server, sameUser)
+		}
+
+		if logErr != nil {
+			return domain.ErrorResult, errors.WithMessage(logErr, "failed to make a new console log")
+		}
+	}
+
 	result, err := pm.executor.ExecWithWriter(
 		ctx,
 		pm.systemctl(command, serviceName),
@@ -521,6 +550,27 @@ func (pm *SystemD) daemonReload(ctx context.Context) error {
 		pm.execOpts(),
 	)
 	return err
+}
+
+// reloadUnits has systemd load the units anew, as daemonReload does, and fails
+// unless systemctl exits with 0 as well: systemd goes on with the units it has
+// loaded until a reload succeeds.
+func (pm *SystemD) reloadUnits(ctx context.Context) error {
+	output, code, err := pm.executor.Exec(ctx, pm.systemctl("daemon-reload", ""), pm.execOpts())
+	if err != nil {
+		return errors.WithMessage(err, "failed to run systemctl daemon-reload")
+	}
+
+	if code != 0 {
+		what := fmt.Sprintf("systemctl daemon-reload exited with code %d", code)
+		if said := strings.TrimSpace(string(output)); said != "" {
+			what += ": " + said
+		}
+
+		return errors.WithMessage(ErrDaemonReloadFailed, what)
+	}
+
+	return nil
 }
 
 func (pm *SystemD) Status(ctx context.Context, server *domain.Server, out io.Writer) (domain.Result, error) {
@@ -596,7 +646,7 @@ func parseSystemctlProperties(raw []byte) map[string]string {
 }
 
 func (pm *SystemD) GetOutput(ctx context.Context, server *domain.Server, out io.Writer) (domain.Result, error) {
-	f, err := os.Open(pm.resolveLogFile(server))
+	f, err := pm.openLog(server)
 	if err != nil {
 		return domain.ErrorResult, errors.WithMessage(err, "failed to open file")
 	}
@@ -608,21 +658,12 @@ func (pm *SystemD) GetOutput(ctx context.Context, server *domain.Server, out io.
 		}
 	}()
 
-	stat, err := f.Stat()
+	// The game server can make its log grow while it is read, through the
+	// descriptors systemd gave it, the moment the daemon opens the log. What
+	// is read is the end of the log as it was when the read began.
+	err = copyLogEnd(out, f, outputSizeLimit)
 	if err != nil {
-		return domain.ErrorResult, errors.WithMessage(err, "failed to get file stat")
-	}
-
-	if stat.Size() > outputSizeLimit {
-		_, err = f.Seek(-outputSizeLimit, io.SeekEnd)
-		if err != nil {
-			return domain.ErrorResult, errors.WithMessage(err, "failed to seek file")
-		}
-	}
-
-	_, err = io.Copy(out, f)
-	if err != nil {
-		return domain.ErrorResult, errors.WithMessage(err, "failed to copy file")
+		return domain.ErrorResult, err
 	}
 
 	return domain.SuccessResult, nil
@@ -631,7 +672,7 @@ func (pm *SystemD) GetOutput(ctx context.Context, server *domain.Server, out io.
 func (pm *SystemD) SendInput(
 	ctx context.Context, input string, server *domain.Server, _ io.Writer,
 ) (domain.Result, error) {
-	f, err := os.OpenFile(pm.resolveStdinFile(server), os.O_WRONLY, 0)
+	f, err := pm.openInput(server)
 	if err != nil {
 		return domain.ErrorResult, errors.WithMessage(err, "failed to open file")
 	}
@@ -713,6 +754,28 @@ func writeFileAtomic(path string, content []byte, perm os.FileMode) error {
 
 //nolint:funlen
 func (pm *SystemD) buildServiceConfig(server *domain.Server) (string, error) {
+	envVars, err := server.EnvironmentVars(pm.cfg)
+	if err != nil {
+		return "", errors.WithMessage(err, "failed to build server environment")
+	}
+
+	// Sorted so that rewriting the unit for an unchanged server produces an
+	// identical file instead of reshuffling the Environment lines every start.
+	envKeys := make([]string, 0, len(envVars))
+	for key := range envVars {
+		envKeys = append(envKeys, key)
+	}
+	sort.Strings(envKeys)
+
+	// The variables are checked before anything else is built: a variable can
+	// reach ExecStart= as well, and the error then names the variable rather
+	// than the argument it ended up in.
+	for _, key := range envKeys {
+		if err := checkUnitValue("variable "+key, key+"="+envVars[key], escapedControlChars); err != nil {
+			return "", err
+		}
+	}
+
 	builder := strings.Builder{}
 	builder.Grow(1000)
 
@@ -761,13 +824,16 @@ func (pm *SystemD) buildServiceConfig(server *domain.Server) (string, error) {
 	builder.WriteString("StandardInput=socket\n")
 
 	logFile := pm.logFile(server)
+	if err := checkUnitValue("the console log path", logFile, ""); err != nil {
+		return "", err
+	}
 
 	builder.WriteString("StandardOutput=append:")
-	builder.WriteString(logFile)
+	builder.WriteString(escapeSpecifiers(logFile))
 	builder.WriteString("\n")
 
 	builder.WriteString("StandardError=append:")
-	builder.WriteString(logFile)
+	builder.WriteString(escapeSpecifiers(logFile))
 	builder.WriteString("\n")
 
 	processWorkDir, err := server.ProcessWorkDir(pm.cfg)
@@ -775,8 +841,12 @@ func (pm *SystemD) buildServiceConfig(server *domain.Server) (string, error) {
 		return "", errors.WithMessage(err, "failed to resolve server process work directory")
 	}
 
+	if err := checkUnitValue("WorkingDirectory", processWorkDir, ""); err != nil {
+		return "", err
+	}
+
 	builder.WriteString("WorkingDirectory=")
-	builder.WriteString(processWorkDir)
+	builder.WriteString(escapeSpecifiers(processWorkDir))
 	builder.WriteString("\n")
 
 	// Supervision follows the server's own autostart preference: a server the
@@ -809,12 +879,20 @@ func (pm *SystemD) buildServiceConfig(server *domain.Server) (string, error) {
 			return "", errors.WithMessage(err, "failed to get user")
 		}
 
+		if err := checkUnitValue("User", runAsUser, ""); err != nil {
+			return "", err
+		}
+
+		if err := checkUnitValue("Group", group, ""); err != nil {
+			return "", err
+		}
+
 		builder.WriteString("User=")
-		builder.WriteString(runAsUser)
+		builder.WriteString(escapeSpecifiers(runAsUser))
 		builder.WriteString("\n")
 
 		builder.WriteString("Group=")
-		builder.WriteString(group)
+		builder.WriteString(escapeSpecifiers(group))
 		builder.WriteString("\n")
 	}
 
@@ -833,19 +911,6 @@ func (pm *SystemD) buildServiceConfig(server *domain.Server) (string, error) {
 		builder.WriteString(strconv.Itoa(cpuQuota))
 		builder.WriteString("%\n")
 	}
-
-	envVars, err := server.EnvironmentVars(pm.cfg)
-	if err != nil {
-		return "", errors.WithMessage(err, "failed to build server environment")
-	}
-
-	// Sorted so that rewriting the unit for an unchanged server produces an
-	// identical file instead of reshuffling the Environment lines every start.
-	envKeys := make([]string, 0, len(envVars))
-	for key := range envVars {
-		envKeys = append(envKeys, key)
-	}
-	sort.Strings(envKeys)
 
 	for _, key := range envKeys {
 		builder.WriteString("Environment=")
@@ -882,6 +947,12 @@ func (pm *SystemD) makeStartCommand(server *domain.Server) (string, error) {
 		return "", ErrEmptyCommand
 	}
 
+	for i, arg := range args {
+		if err := checkUnitValue(fmt.Sprintf("argument %d of ExecStart", i), arg, escapedControlChars); err != nil {
+			return "", err
+		}
+	}
+
 	processWorkDir, err := server.ProcessWorkDir(pm.cfg)
 	if err != nil {
 		return "", errors.WithMessage(err, "failed to resolve server process work directory")
@@ -894,16 +965,54 @@ func (pm *SystemD) makeStartCommand(server *domain.Server) (string, error) {
 		return "", err
 	}
 
+	if err := checkUnitValue("the program of ExecStart", foundPath, escapedControlChars); err != nil {
+		return "", err
+	}
+
 	args[0] = foundPath
 
 	return systemdQuoteArgs(args), nil
+}
+
+// escapedControlChars are the control characters a value of ExecStart= or
+// Environment= may have. A newline is written as \n in both, and a tab as \t
+// in Environment=, see escapeSystemdEnv, and systemd turns them back into the
+// characters. A tab in an argument of ExecStart= is written as it is, inside
+// the double quotes of the argument, see systemdQuoteArg. Nothing else in a
+// unit is read with escapes.
+const escapedControlChars = "\t\n"
+
+// checkUnitValue refuses a value for a unit file with a control character in
+// it, other than the ones in escaped.
+//
+// systemd reads a unit line by line, and a line ends at a carriage return or
+// a NUL as well as at a newline. Whatever follows one of those in a value is
+// a line of its own, so a variable of a game server with one in it could add
+// any setting to the unit of its server, such as an ExecStartPre= that runs as
+// root. The other control characters are refused as well: none of them
+// belongs in a unit, and the unit is written with root's privileges.
+func checkUnitValue(field, value, escaped string) error {
+	for _, r := range value {
+		if unicode.IsControl(r) && !strings.ContainsRune(escaped, r) {
+			return errors.WithMessagef(ErrUnitControlCharacter, "%s contains %U", field, r)
+		}
+	}
+
+	return nil
+}
+
+// escapeSpecifiers keeps systemd from expanding specifiers such as %h or %u
+// in a value of a setting that has them expanded, such as a path.
+func escapeSpecifiers(value string) string {
+	return strings.ReplaceAll(value, "%", "%%")
 }
 
 // systemdQuoteArgs serializes an argument vector for a systemd ExecStart= line.
 // systemd's parser is not a POSIX shell: it performs environment ("$", "${}")
 // and specifier ("%") expansion even inside quotes, so those are escaped as "$$"
 // and "%%", and each argument is double-quoted when it contains whitespace or
-// quoting characters so it stays a single argument.
+// quoting characters so it stays a single argument. An argument with a
+// semicolon is quoted too: a lone unquoted ";" separates two commands.
 func systemdQuoteArgs(args []string) string {
 	quoted := make([]string, len(args))
 	for i, arg := range args {
@@ -920,7 +1029,7 @@ func systemdQuoteArg(arg string) string {
 		return `""`
 	}
 
-	if !strings.ContainsAny(arg, " \t\n'\"\\") {
+	if !strings.ContainsAny(arg, " \t\n'\"\\;") {
 		return arg
 	}
 
@@ -945,27 +1054,29 @@ func systemdQuoteArg(arg string) string {
 	return b.String()
 }
 
-func (pm *SystemD) makeSocket(ctx context.Context, server *domain.Server) error {
-	f, err := os.OpenFile(pm.socketFile(server), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+// makeSocket writes the socket unit of the server the way makeService writes
+// the service unit: the content is built first and lands through a rename.
+func (pm *SystemD) makeSocket(_ context.Context, server *domain.Server) error {
+	c, err := pm.buildSocketConfig(server)
 	if err != nil {
-		return errors.WithMessage(err, "failed to open file")
+		return errors.WithMessage(err, "failed to build socket config")
 	}
-	defer func() {
-		err := f.Close()
-		if err != nil {
-			logger.Warn(ctx, errors.WithMessage(err, "failed to close file"))
-		}
-	}()
 
-	_, err = f.WriteString(pm.buildSocketConfig(server))
-	if err != nil {
-		return errors.WithMessage(err, "failed to write to file")
+	socketFile := pm.socketFile(server)
+
+	if err := writeFileAtomic(socketFile, []byte(c), 0644); err != nil {
+		return errors.WithMessagef(err, "failed to write socket file %s", socketFile)
 	}
 
 	return nil
 }
 
-func (pm *SystemD) buildSocketConfig(server *domain.Server) string {
+func (pm *SystemD) buildSocketConfig(server *domain.Server) (string, error) {
+	stdinFile := pm.stdinFile(server)
+	if err := checkUnitValue("ListenFIFO", stdinFile, ""); err != nil {
+		return "", err
+	}
+
 	builder := strings.Builder{}
 	builder.Grow(1000)
 
@@ -980,7 +1091,7 @@ func (pm *SystemD) buildSocketConfig(server *domain.Server) string {
 	builder.WriteString("[Socket]\n")
 
 	builder.WriteString("ListenFIFO=")
-	builder.WriteString(pm.stdinFile(server))
+	builder.WriteString(escapeSpecifiers(stdinFile))
 	builder.WriteString("\n")
 
 	builder.WriteString("Service=")
@@ -988,26 +1099,30 @@ func (pm *SystemD) buildSocketConfig(server *domain.Server) string {
 	builder.WriteString(server.XID())
 	builder.WriteString(".service\n")
 
-	return builder.String()
+	return builder.String(), nil
 }
 
-// Full path to log file.
+// logFile is the console log the service unit of server appends the output
+// of the game server to.
 func (pm *SystemD) logFile(server *domain.Server) string {
-	builder := strings.Builder{}
-	builder.Grow(100)
-
-	builder.WriteString(pm.cfg.WorkDir())
-	builder.WriteRune(filepath.Separator)
-	builder.WriteString(systemdFilesDir)
-	builder.WriteRune(filepath.Separator)
-	builder.WriteString(server.XID())
-	builder.WriteString(".log")
-
-	return builder.String()
+	return pm.consoleFile(server, logFileSuffix)
 }
 
-// Full path to stdin file.
+// stdinFile is the FIFO the socket unit of server hands to the game server as
+// its standard input.
 func (pm *SystemD) stdinFile(server *domain.Server) string {
+	return pm.consoleFile(server, stdinFileSuffix)
+}
+
+// consoleFile is the console file with suffix of server: in the state
+// directory under the system scope, see systemd_files.go, and in the work
+// directory under the user scope, where the daemon and the game servers are
+// the same user.
+func (pm *SystemD) consoleFile(server *domain.Server, suffix string) string {
+	if !pm.isUserScope() {
+		return filepath.Join(pm.consoleDirPath(), server.XID()+suffix)
+	}
+
 	builder := strings.Builder{}
 	builder.Grow(100)
 
@@ -1016,7 +1131,7 @@ func (pm *SystemD) stdinFile(server *domain.Server) string {
 	builder.WriteString(systemdFilesDir)
 	builder.WriteRune(filepath.Separator)
 	builder.WriteString(server.XID())
-	builder.WriteString(".stdin")
+	builder.WriteString(suffix)
 
 	return builder.String()
 }
@@ -1152,6 +1267,35 @@ func (pm *SystemD) userAndGroup(server *domain.Server) (string, string, error) {
 	return systemUser.Username, systemUser.Gid, nil
 }
 
+// unitRunsAs tells whether the service unit of server, as it is written now,
+// runs the game server as the user server runs as, which is what its User=
+// is written from. A server with no unit, or with a unit that has no User=,
+// has no other user to tell from it. A unit that cannot be read counts as one
+// of another user.
+func (pm *SystemD) unitRunsAs(server *domain.Server) bool {
+	unit, err := os.ReadFile(pm.serviceFile(server))
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+
+	if err != nil {
+		return false
+	}
+
+	runAs, _, err := pm.userAndGroup(server)
+	if err != nil {
+		return false
+	}
+
+	for line := range strings.Lines(string(unit)) {
+		if value, ok := strings.CutPrefix(strings.TrimRight(line, "\r\n"), "User="); ok {
+			return value == escapeSpecifiers(runAs)
+		}
+	}
+
+	return true
+}
+
 func (pm *SystemD) Attach(
 	ctx context.Context, server *domain.Server, in io.Reader, out io.Writer,
 ) error {
@@ -1165,7 +1309,7 @@ func (pm *SystemD) Attach(
 		return ErrServiceNotRunning
 	}
 
-	logFile, err := os.Open(pm.resolveLogFile(server))
+	logFile, err := pm.openLog(server)
 	if err != nil {
 		return errors.WithMessage(err, "failed to open log file")
 	}
@@ -1174,7 +1318,15 @@ func (pm *SystemD) Attach(
 		return errors.WithMessage(err, "failed to seek log file")
 	}
 
-	stdinFile, err := pm.openFIFOWithTimeout(ctx, pm.resolveStdinFile(server), 5*time.Second)
+	// The input of the system scope opens without waiting, see
+	// consoleOpenFlags: the socket unit keeps the FIFO open for reading for as
+	// long as it listens.
+	var stdinFile *os.File
+	if pm.isUserScope() {
+		stdinFile, err = pm.openFIFOWithTimeout(ctx, pm.resolveStdinFile(server), 5*time.Second)
+	} else {
+		stdinFile, err = pm.openInput(server)
+	}
 	if err != nil {
 		_ = logFile.Close()
 		return err
@@ -1185,7 +1337,6 @@ func (pm *SystemD) Attach(
 	g.Go(func() error {
 		<-gctx.Done()
 		_ = stdinFile.Close()
-		_ = logFile.Close()
 		return nil
 	})
 
@@ -1211,29 +1362,7 @@ func (pm *SystemD) Attach(
 	})
 
 	g.Go(func() error {
-		buf := make([]byte, 4096)
-		for {
-			n, readErr := logFile.Read(buf)
-			if n > 0 {
-				if _, writeErr := out.Write(buf[:n]); writeErr != nil {
-					return errors.WithMessage(writeErr, "failed to write output")
-				}
-			}
-			if readErr != nil {
-				if errors.Is(readErr, os.ErrClosed) {
-					return nil
-				}
-				if readErr == io.EOF {
-					select {
-					case <-gctx.Done():
-						return nil
-					case <-time.After(200 * time.Millisecond):
-						continue
-					}
-				}
-				return errors.WithMessage(readErr, "failed to read log file")
-			}
-		}
+		return pm.followLog(gctx, server, logFile, out)
 	})
 
 	g.Go(func() error {
@@ -1258,6 +1387,147 @@ func (pm *SystemD) Attach(
 	}
 
 	return nil
+}
+
+// newerLogOf is (*SystemD).newerLog, a variable so that tests can change the
+// log of the previous run in the moment an attach finds the log of the next.
+var newerLogOf = (*SystemD).newerLog
+
+// followLog copies what is appended to the console log of server to out, from
+// where f, the log opened for it, stands, until ctx ends. It closes the logs
+// it holds when it returns.
+//
+// A start or a restart through the daemon puts a new log in place of the one f
+// is, see newLog, before systemd stops the game server, which goes on writing
+// to f while it stops. Once f has nothing more to read, the log of server is
+// looked at about once a second. A new one is taken only once the game server
+// of the next run has written to it, which systemd starts only when the one
+// of the previous run has ended: f is complete by then. What f holds at that
+// moment is read first, in the loop that ends with ctx as every read does, and
+// then the new log from its start. Nothing added to f later is read: only
+// whoever kept a name of f or a descriptor to it could add it, the tenant of
+// the game server included, and it would hold the console on the previous run
+// for as long as f grows.
+func (pm *SystemD) followLog(ctx context.Context, server *domain.Server, f *os.File, out io.Writer) error {
+	// next is the log of the next run once it is found, and left is how much
+	// of f is still read before followLog goes on with it.
+	var (
+		next *os.File
+		left int64
+	)
+
+	defer func() {
+		_ = f.Close()
+
+		if next != nil {
+			_ = next.Close()
+		}
+	}()
+
+	buf := make([]byte, 4096)
+	lookedAt := time.Now()
+
+	for ctx.Err() == nil {
+		chunk := buf
+
+		if next != nil {
+			if left <= 0 {
+				_ = f.Close()
+				f, next = next, nil
+
+				continue
+			}
+
+			chunk = buf[:min(left, int64(len(buf)))]
+		}
+
+		n, err := f.Read(chunk)
+		if n > 0 {
+			if _, writeErr := out.Write(chunk[:n]); writeErr != nil {
+				return errors.WithMessage(writeErr, "failed to write output")
+			}
+
+			if next != nil {
+				left -= int64(n)
+			}
+		}
+
+		if err == nil {
+			continue
+		}
+
+		if !errors.Is(err, io.EOF) {
+			return errors.WithMessage(err, "failed to read log file")
+		}
+
+		// f has become shorter than it was when the next log was found.
+		if next != nil {
+			left = 0
+
+			continue
+		}
+
+		if time.Since(lookedAt) >= logLookInterval {
+			lookedAt = time.Now()
+
+			if newer := newerLogOf(pm, server, f); newer != nil {
+				next = newer
+
+				left, err = unreadPart(f)
+				if err != nil {
+					return err
+				}
+
+				continue
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+
+	return nil
+}
+
+// unreadPart tells how much of f lies past where it is read up to.
+func unreadPart(f *os.File) (int64, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return 0, errors.Wrapf(err, "failed to check %s", f.Name())
+	}
+
+	at, err := f.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return 0, errors.Wrapf(err, "failed to check %s", f.Name())
+	}
+
+	return info.Size() - at, nil
+}
+
+// newerLog returns the console log of server, opened for reading, when it is
+// another file than f that a game server has written to, and nil when it is
+// f, is still empty or cannot be opened.
+func (pm *SystemD) newerLog(server *domain.Server, f *os.File) *os.File {
+	current, err := f.Stat()
+	if err != nil {
+		return nil
+	}
+
+	next, err := pm.openLog(server)
+	if err != nil {
+		return nil
+	}
+
+	info, err := next.Stat()
+	if err != nil || os.SameFile(current, info) || info.Size() == 0 {
+		_ = next.Close()
+
+		return nil
+	}
+
+	return next
 }
 
 func (pm *SystemD) openFIFOWithTimeout(

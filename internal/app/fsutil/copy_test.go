@@ -259,6 +259,51 @@ func TestCopyTree_FileOverALongerOne(t *testing.T) {
 	assert.Equal(t, "own", string(content))
 }
 
+// A copy that fails tells whether the source or the destination was in the
+// way: the installation goes on to its next source after the first only.
+func TestCopyTree_SourceErrorsAreToldApart(t *testing.T) {
+	t.Parallel()
+
+	t.Run("entry_of_the_source_is_gone", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		src := filepath.Join(dir, "src")
+		dst := filepath.Join(dir, "dst")
+		require.NoError(t, os.MkdirAll(src, 0o755))
+		require.NoError(t, os.MkdirAll(dst, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(src, "a.cfg"), []byte("A"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(src, "b.cfg"), []byte("B"), 0o644))
+
+		opts := CopyOptions{written: func(string) {
+			require.NoError(t, os.Remove(filepath.Join(src, "b.cfg")))
+		}}
+
+		err := CopyTree(openTestRoot(t, src), ".", openTestRoot(t, dst), ".", opts)
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to stat directory entry")
+		require.ErrorIs(t, err, os.ErrNotExist)
+		assert.True(t, IsSourceError(err))
+	})
+
+	t.Run("file_meets_a_directory_of_the_destination", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		src := filepath.Join(dir, "src")
+		dst := filepath.Join(dir, "dst")
+		require.NoError(t, os.MkdirAll(src, 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(dst, "a.cfg", "inner"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(src, "a.cfg"), []byte("A"), 0o644))
+
+		err := CopyTree(openTestRoot(t, src), ".", openTestRoot(t, dst), ".", CopyOptions{})
+
+		require.Error(t, err)
+		assert.False(t, IsSourceError(err))
+	})
+}
+
 // treeFiles reads every regular file below dir, keyed by its slash-separated
 // path, and lists the directories, so that two snapshots compare as a whole.
 func treeFiles(t *testing.T, dir string) map[string]string {

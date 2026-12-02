@@ -81,15 +81,21 @@ func BuildCommandArgsWithPaths(
 	return args, nil
 }
 
+// MakeFullCommand builds the argument vector of a command the daemon runs on
+// its own behalf, such as scripts.install and scripts.delete. The template is
+// tokenized before the placeholders are substituted, as in BuildCommandArgs.
+//
+// It used to substitute into the template and leave the splitting to the
+// executor, so a value with a space or a quote in it turned into arguments of
+// its own. Those scripts run as root on a daemon that runs as root, and the
+// values include what a tenant sets: the server variables and settings.
 func MakeFullCommand(
 	cfg workDirReader,
 	server *Server,
 	commandTemplate string,
 	serverCommand string,
-) (string, error) {
-	commandTemplate = strings.Replace(commandTemplate, "{command}", serverCommand, 1)
-
-	return ReplaceShortCodes(commandTemplate, cfg, server)
+) ([]string, error) {
+	return BuildCommandArgs(cfg, server, commandTemplate, serverCommand)
 }
 
 func ReplaceShortCodes(commandTemplate string, cfg workDirReader, server *Server) (string, error) {
@@ -154,7 +160,7 @@ func newServerReplacer(cfg workDirReader, server *Server, paths CommandPaths) (*
 		"{rcon_password}", server.RCONPassword(),
 		"{user}", server.User(),
 		"{node_work_path}", cfg.WorkDir(),
-		"{node_tools_path}", cfg.WorkDir()+"/tools",
+		"{node_tools_path}", cfg.ToolsDir(),
 	)
 
 	for k, v := range vars {

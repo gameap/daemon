@@ -14,8 +14,6 @@ echo "Loading configuration..."
 sleep 2
 echo "Server started"
 
-while [ true ]
-do
-   sleep 30
-   date +%s
-done
+# The sleep takes the place of the shell: killing the start leaves no process
+# behind that holds its output.
+exec sleep 30

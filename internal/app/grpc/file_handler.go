@@ -9,7 +9,6 @@ import (
 	"path"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/gameap/daemon/internal/app/fsutil"
 	"github.com/gameap/daemon/internal/app/osowner"
@@ -80,16 +79,18 @@ func (h *GRPCFileHandler) HandleFileRead(
 		}, nil
 	}
 
+	// This runs on the receive loop of the gateway stream: a FIFO waited on
+	// here would hold up every request of the node.
+	file, info, err := fsutil.OpenOwnFile(root, target.Tenant, rel)
+	if err != nil {
+		return &pb.FileReadResponse{RequestId: requestID, Success: false, Error: err.Error()}, nil
+	}
+	defer file.Close()
+
 	offset := req.GetOffset()
 	length := req.GetLength()
 
 	if offset > 0 || length > 0 {
-		file, openErr := root.Open(rel)
-		if openErr != nil {
-			return &pb.FileReadResponse{RequestId: requestID, Success: false, Error: openErr.Error()}, nil
-		}
-		defer file.Close()
-
 		if offset > 0 {
 			if _, seekErr := file.Seek(offset, io.SeekStart); seekErr != nil {
 				return &pb.FileReadResponse{RequestId: requestID, Success: false, Error: seekErr.Error()}, nil
@@ -119,7 +120,7 @@ func (h *GRPCFileHandler) HandleFileRead(
 		}, nil
 	}
 
-	data, err := root.ReadFile(rel)
+	data, err := io.ReadAll(file)
 	if err != nil {
 		return &pb.FileReadResponse{RequestId: requestID, Success: false, Error: err.Error()}, nil
 	}
@@ -130,7 +131,7 @@ func (h *GRPCFileHandler) HandleFileRead(
 func (h *GRPCFileHandler) HandleFileWrite(
 	_ context.Context, requestID string, req *pb.FileWriteRequest,
 ) (*pb.FileWriteResponse, error) {
-	target, err := h.confiner(req.GetRoot()).Resolve(req.Path, fsutil.TargetEntry)
+	target, err := h.confiner(req.GetRoot()).ResolveChange(req.Path, fsutil.TargetEntry)
 	if err != nil {
 		return &pb.FileWriteResponse{RequestId: requestID, Success: false, Error: err.Error()}, nil
 	}
@@ -177,19 +178,102 @@ func (h *GRPCFileHandler) HandleFileWrite(
 		mode = 0644
 	}
 
-	if err := root.WriteFile(rel, req.Content, mode); err != nil {
+	if err := writeFile(root, target.Tenant, rel, req.Content, mode, owner); err != nil {
 		return &pb.FileWriteResponse{RequestId: requestID, Success: false, Error: err.Error()}, nil
 	}
 
-	if chErr := osowner.ApplyToPathInRoot(root, rel, owner); chErr != nil {
-		return &pb.FileWriteResponse{
-			RequestId: requestID,
-			Success:   false,
-			Error:     errors.Wrap(chErr, "failed to chown written file").Error(),
-		}, nil
+	return &pb.FileWriteResponse{RequestId: requestID, Success: true}, nil
+}
+
+// fileWritePrefix starts the name of a file HandleFileWrite writes until it is
+// complete, see fsutil.PutFile.
+const fileWritePrefix = ".gameap-write-"
+
+// writeFile writes content to the file rel of root for tenant. Symlinks to it are
+// followed the way root follows them, a game server may keep its configuration
+// behind one. What is not a regular file is refused.
+//
+// A file of the tenant's with no other name is written in place, see
+// fsutil.OpenToRewrite: the game server goes on writing into a log it holds
+// open, and a daemon that is not root need not add a name to the directory.
+// Any other file is put a new file in place of with fsutil.PutFile: the tenant
+// may have a hard link to a file of the node standing there, which writing
+// into would overwrite.
+//
+// A file written over keeps its permission bits, never the setuid and setgid
+// ones, and, without owner, its owner, as writing into it did, see
+// fsutil.KeepOwner. A new file is created with mode, subject to the umask.
+func writeFile(
+	root *os.Root, tenant fsutil.Tenant, rel string, content []byte, mode os.FileMode, owner osowner.Options,
+) error {
+	name, err := fsutil.ResolveInRoot(root, rel)
+	if err != nil {
+		return err
 	}
 
-	return &pb.FileWriteResponse{RequestId: requestID, Success: true}, nil
+	replaced, err := root.Lstat(name)
+
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		replaced = nil
+	case err != nil:
+		return err
+	case !replaced.Mode().IsRegular():
+		return fsutil.NotRegular(rel, replaced.Mode())
+	default:
+		mode = replaced.Mode().Perm()
+
+		file, err := fsutil.OpenToRewrite(root, tenant, name, replaced)
+		if err != nil {
+			return err
+		}
+
+		if file != nil {
+			return rewriteFile(file, content, owner)
+		}
+	}
+
+	return fsutil.PutFile(root, name, fileWritePrefix, mode, func(file *os.File) error {
+		if _, err := file.Write(content); err != nil {
+			return errors.Wrap(err, "failed to write the file")
+		}
+
+		if replaced != nil {
+			if err := file.Chmod(mode); err != nil {
+				return errors.Wrap(err, "failed to set the file mode")
+			}
+		}
+
+		if owner.IsZero() {
+			if replaced != nil {
+				fsutil.KeepOwner(root, tenant, file, replaced)
+			}
+
+			return nil
+		}
+
+		return errors.WithMessage(osowner.ApplyToFile(file, owner), "failed to chown written file")
+	})
+}
+
+// rewriteFile writes content to file, opened by fsutil.OpenToRewrite, in place
+// of what it holds, gives it to owner, and closes it.
+func rewriteFile(file *os.File, content []byte, owner osowner.Options) (err error) {
+	defer func() {
+		if closeErr := file.Close(); err == nil && closeErr != nil {
+			err = errors.Wrap(closeErr, "failed to close the file")
+		}
+	}()
+
+	if err := file.Truncate(0); err != nil {
+		return errors.Wrap(err, "failed to truncate the file")
+	}
+
+	if _, err := file.Write(content); err != nil {
+		return errors.Wrap(err, "failed to write the file")
+	}
+
+	return errors.WithMessage(osowner.ApplyToFile(file, owner), "failed to chown written file")
 }
 
 func (h *GRPCFileHandler) HandleFileList(
@@ -218,13 +302,55 @@ func (h *GRPCFileHandler) HandleFileList(
 	return &pb.FileListResponse{RequestId: requestID, Success: true, Files: files}, nil
 }
 
+// maxListedPathBytes is how long the paths and names of what a listing answers
+// with may be in all, see listing.
+const maxListedPathBytes = 64 << 20
+
+// listing is what a listing answers with: no more than
+// fsutil.MaxListedEntries entries, whose paths and names are no longer than
+// maxListedPathBytes in all. The tenant names the entries, makes them as many
+// as its disk holds, and nests them as deep as the walk goes: a listing of
+// 409200 entries, 1023 directories one in the other with 400 names in each,
+// took 1 GiB. A listing that would answer with more fails, at the entry that
+// would take it past either bound.
+type listing struct {
+	files     []*pb.FileStat
+	pathBytes int
+}
+
+func (l *listing) add(name string, info os.FileInfo) error {
+	if len(l.files) >= fsutil.MaxListedEntries {
+		return errors.Errorf(
+			"the listing has more than %d entries, at %q", fsutil.MaxListedEntries, fsutil.ShortPath(name),
+		)
+	}
+
+	l.pathBytes += len(name) + len(info.Name())
+	if l.pathBytes > maxListedPathBytes {
+		return errors.Errorf(
+			"the paths of the listing are longer than %d MiB in all, at %q",
+			maxListedPathBytes>>20, fsutil.ShortPath(name),
+		)
+	}
+
+	l.files = append(l.files, fileInfoToStat(name, info))
+
+	return nil
+}
+
+// listFlat lists the directory rel of root. It runs on the receive loop of the
+// gateway stream: the directory is opened as one, see fsutil.ReadDir, since a
+// FIFO the tenant put under the name would hold up every request of the node.
+// A directory of more than fsutil.MaxListedEntries entries is not read to its
+// end, and what the listing answers with is bounded, see listing.
 func listFlat(root *os.Root, rel, requestPath, pattern string) ([]*pb.FileStat, error) {
-	entries, err := fs.ReadDir(root.FS(), rel)
+	entries, err := fsutil.ReadDir(root, rel, nil)
 	if err != nil {
 		return nil, err
 	}
 
-	files := make([]*pb.FileStat, 0, len(entries))
+	listed := listing{files: make([]*pb.FileStat, 0, len(entries))}
+
 	for _, entry := range entries {
 		if pattern != "" {
 			if matched, _ := path.Match(pattern, entry.Name()); !matched {
@@ -237,14 +363,16 @@ func listFlat(root *os.Root, rel, requestPath, pattern string) ([]*pb.FileStat, 
 			continue
 		}
 
-		files = append(files, fileInfoToStat(path.Join(requestPath, entry.Name()), info))
+		if err := listed.add(path.Join(requestPath, entry.Name()), info); err != nil {
+			return nil, err
+		}
 	}
 
-	return files, nil
+	return listed.files, nil
 }
 
 func listRecursive(root *os.Root, rel, requestPath, pattern string) ([]*pb.FileStat, error) {
-	// fs.WalkDir reports a missing start directory through the callback, which
+	// The walk reports a missing start directory through the callback, which
 	// swallows it below along with unreadable entries, so a non-existent path
 	// would answer with an empty success. Stat first to fail explicitly.
 	rootInfo, err := fs.Stat(root.FS(), rel)
@@ -257,11 +385,24 @@ func listRecursive(root *os.Root, rel, requestPath, pattern string) ([]*pb.FileS
 		return nil, errors.Errorf("path %q is not a directory", requestPath)
 	}
 
-	var files []*pb.FileStat
+	return listTree(root, rel, rootInfo, requestPath, pattern)
+}
 
-	err = fs.WalkDir(root.FS(), rel, func(name string, d fs.DirEntry, walkErr error) error {
+// listTree lists the tree of the directory rel of root, found to be start. The
+// tenant can put a FIFO or another directory in place of every directory of
+// it, also once the walk has looked at it: each is read as the one the walk
+// found, see fsutil.WalkDir, and what is not is left out. A directory
+// fsutil.MaxTreeDepth levels below rel fails the listing, and so does one the
+// walk does not read for its entries, see fsutil.Listings, and a tree of more
+// entries than a listing answers with, see listing.
+func listTree(root *os.Root, rel string, start os.FileInfo, requestPath, pattern string) ([]*pb.FileStat, error) {
+	var listed listing
+
+	err := fsutil.WalkDir(root, rel, start, func(name string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			if name == rel {
+			// A tree nested too deep or too wide is not listed in part as if
+			// the rest of it were not there.
+			if name == rel || errors.Is(walkErr, fsutil.ErrTooDeep) || errors.Is(walkErr, fsutil.ErrTooWide) {
 				return walkErr
 			}
 
@@ -286,17 +427,16 @@ func listRecursive(root *os.Root, rel, requestPath, pattern string) ([]*pb.FileS
 			return nil
 		}
 
-		files = append(files, fileInfoToStat(path.Join(requestPath, sub), info))
-
-		return nil
+		return listed.add(path.Join(requestPath, sub), info)
 	})
 
-	return files, err
+	return listed.files, err
 }
 
 // relUnder returns name expressed relative to base, or ok=false when name is
-// base itself (the walk start, which is not a listed entry). os.Root + the
-// io/fs walk are inherently confined, so no extra containment check is needed.
+// base itself (the walk start, which is not a listed entry). os.Root and the
+// walk through it are inherently confined, so no extra containment check is
+// needed.
 func relUnder(base, name string) (string, bool) {
 	if name == base {
 		return "", false
@@ -350,7 +490,7 @@ func (h *GRPCFileHandler) HandleFileOperation(
 		return h.handleExistsOp(confiner, rid, req.GetExistsParams())
 
 	case pb.FileOperationType_FILE_OPERATION_TYPE_DELETE:
-		return h.handleDeleteOp(confiner, rid, req.GetDeleteParams())
+		return h.handleDeleteOp(ctx, confiner, rid, req.GetDeleteParams())
 
 	case pb.FileOperationType_FILE_OPERATION_TYPE_MOVE:
 		return h.handleMoveOp(confiner, rid, req.GetMoveParams())
@@ -418,39 +558,49 @@ func (h *GRPCFileHandler) handleExistsOp(
 	if p == nil {
 		return fileOpErrResp(rid, errors.New("exists_params required"))
 	}
-	target, err := confiner.Resolve(p.GetPath(), fsutil.TargetEntry)
-	if err != nil {
-		return fileOpErrResp(rid, err)
-	}
-	defer target.Close()
 
-	_, statErr := target.Root.Stat(target.Rel)
+	exists := false
+
+	// A path below the directory of a game server that is not there is not
+	// placed for its tenant, see fsutil.Confiner: nothing is there.
+	target, err := confiner.Resolve(p.GetPath(), fsutil.TargetEntry)
+
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return fileOpErrResp(rid, err)
+	default:
+		_, statErr := target.Root.Stat(target.Rel)
+		_ = target.Close()
+
+		exists = statErr == nil
+	}
 
 	return &pb.FileOperationResponse{
 		RequestId: rid,
 		Success:   true,
 		Result: &pb.FileOperationResponse_ExistsResult{
 			ExistsResult: &pb.ExistsResult{
-				Exists: statErr == nil,
+				Exists: exists,
 			},
 		},
 	}, nil
 }
 
 func (h *GRPCFileHandler) handleDeleteOp(
-	confiner *fsutil.Confiner, rid string, p *pb.DeleteParams,
+	ctx context.Context, confiner *fsutil.Confiner, rid string, p *pb.DeleteParams,
 ) (*pb.FileOperationResponse, error) {
 	if p == nil {
 		return fileOpErrResp(rid, errors.New("delete_params required"))
 	}
-	target, err := confiner.Resolve(p.GetPath(), fsutil.TargetEntry)
+	target, err := confiner.ResolveChange(p.GetPath(), fsutil.TargetEntry)
 	if err != nil {
 		return fileOpErrResp(rid, err)
 	}
 	defer target.Close()
 
 	if p.GetRecursive() {
-		err = target.Root.RemoveAll(target.Rel)
+		err = fsutil.RemoveAll(ctx, target.Root, target.Rel)
 	} else {
 		err = target.Root.Remove(target.Rel)
 	}
@@ -466,13 +616,13 @@ func (h *GRPCFileHandler) handleMoveOp(
 	if p == nil {
 		return fileOpErrResp(rid, errors.New("move_params required"))
 	}
-	src, err := confiner.Resolve(p.GetSource(), fsutil.TargetEntry)
+	src, err := confiner.ResolveChange(p.GetSource(), fsutil.TargetEntry)
 	if err != nil {
 		return fileOpErrResp(rid, err)
 	}
 	defer src.Close()
 
-	dst, err := confiner.Resolve(p.GetDestination(), fsutil.TargetEntry)
+	dst, err := confiner.ResolveChange(p.GetDestination(), fsutil.TargetEntry)
 	if err != nil {
 		return fileOpErrResp(rid, err)
 	}
@@ -498,13 +648,18 @@ func (h *GRPCFileHandler) handleCopyOp(
 	}
 	defer src.Close()
 
-	dst, err := confiner.Resolve(p.GetDestination(), fsutil.TargetTree)
+	dst, err := confiner.ResolveChange(p.GetDestination(), fsutil.TargetTree)
 	if err != nil {
 		return fileOpErrResp(rid, err)
 	}
 	defer dst.Close()
 
-	if err := fsutil.CopyTree(src.Root, src.Rel, dst.Root, dst.Rel, fsutil.CopyOptions{}); err != nil {
+	err = fsutil.CopyTree(src.Root, src.Rel, dst.Root, dst.Rel, fsutil.CopyOptions{
+		OwnFilesOnly: true,
+		SrcTenant:    src.Tenant,
+		DstTenant:    dst.Tenant,
+	})
+	if err != nil {
 		return fileOpErrResp(rid, err)
 	}
 	return fileOpOkResp(rid)
@@ -516,13 +671,13 @@ func (h *GRPCFileHandler) handleChmodOp(
 	if p == nil {
 		return fileOpErrResp(rid, errors.New("chmod_params required"))
 	}
-	target, err := confiner.Resolve(p.GetPath(), fsutil.TargetEntry)
+	target, err := confiner.ResolveChange(p.GetPath(), fsutil.TargetEntry)
 	if err != nil {
 		return fileOpErrResp(rid, err)
 	}
 	defer target.Close()
 
-	if err := target.Root.Chmod(target.Rel, permMode(p.GetMode())); err != nil {
+	if err := fsutil.ChmodInRoot(target.Root, target.Tenant, target.Rel, permMode(p.GetMode())); err != nil {
 		return fileOpErrResp(rid, err)
 	}
 	return fileOpOkResp(rid)
@@ -534,13 +689,13 @@ func (h *GRPCFileHandler) handleChownOp(
 	if p == nil {
 		return fileOpErrResp(rid, errors.New("chown_params required"))
 	}
-	target, err := confiner.Resolve(p.GetPath(), fsutil.TargetEntry)
+	target, err := confiner.ResolveChange(p.GetPath(), fsutil.TargetEntry)
 	if err != nil {
 		return fileOpErrResp(rid, err)
 	}
 	defer target.Close()
 
-	if err := target.Root.Chown(target.Rel, int(p.GetUid()), int(p.GetGid())); err != nil {
+	if err := fsutil.ChownInRoot(target.Root, target.Tenant, target.Rel, int(p.GetUid()), int(p.GetGid())); err != nil {
 		return fileOpErrResp(rid, err)
 	}
 	return fileOpOkResp(rid)
@@ -552,7 +707,7 @@ func (h *GRPCFileHandler) handleMkdirOp(
 	if p == nil {
 		return fileOpErrResp(rid, errors.New("mkdir_params required"))
 	}
-	target, err := confiner.Resolve(p.GetPath(), fsutil.TargetEntry)
+	target, err := confiner.ResolveChange(p.GetPath(), fsutil.TargetEntry)
 	if err != nil {
 		return fileOpErrResp(rid, err)
 	}
@@ -607,27 +762,14 @@ func (h *GRPCFileHandler) handleTouchOp(
 	if p == nil {
 		return fileOpErrResp(rid, errors.New("touch_params required"))
 	}
-	target, err := confiner.Resolve(p.GetPath(), fsutil.TargetEntry)
+	target, err := confiner.ResolveChange(p.GetPath(), fsutil.TargetEntry)
 	if err != nil {
 		return fileOpErrResp(rid, err)
 	}
 	defer target.Close()
 
-	root, rel := target.Root, target.Rel
-
-	if _, statErr := root.Stat(rel); os.IsNotExist(statErr) {
-		f, createErr := root.Create(rel)
-		if createErr != nil {
-			return fileOpErrResp(rid, createErr)
-		}
-		f.Close()
-	} else if statErr != nil {
-		return fileOpErrResp(rid, statErr)
-	} else {
-		now := time.Now()
-		if err := root.Chtimes(rel, now, now); err != nil {
-			return fileOpErrResp(rid, err)
-		}
+	if err := fsutil.TouchInRoot(target.Root, target.Tenant, target.Rel); err != nil {
+		return fileOpErrResp(rid, err)
 	}
 	return fileOpOkResp(rid)
 }
@@ -681,12 +823,13 @@ func hashConfinedFile(
 	}
 	defer target.Close()
 
-	return hashFileInRoot(ctx, target.Root, target.Rel, path, algorithm)
+	return hashFileInRoot(ctx, target.Root, target.Tenant, target.Rel, path, algorithm)
 }
 
-// hashFileInRoot hashes the file rel of root and reports it under requestPath.
+// hashFileInRoot hashes the file rel of root for tenant and reports it under
+// requestPath.
 func hashFileInRoot(
-	ctx context.Context, root *os.Root, rel, requestPath string, algorithm pb.HashAlgorithm,
+	ctx context.Context, root *os.Root, tenant fsutil.Tenant, rel, requestPath string, algorithm pb.HashAlgorithm,
 ) *pb.FileHash {
 	fh := &pb.FileHash{Path: requestPath}
 
@@ -712,7 +855,7 @@ func hashFileInRoot(
 		return fh
 	}
 
-	f, err := root.Open(rel)
+	f, _, err := fsutil.OpenOwnFile(root, tenant, rel)
 	if err != nil {
 		fh.Error = err.Error()
 		return fh

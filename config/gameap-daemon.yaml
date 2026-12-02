@@ -98,10 +98,25 @@ log_level: debug
 # ------------------------------------------------------------------
 
 # Base directory where game servers are installed.
+# A daemon running as root on Linux or macOS warns at startup when a user other
+# than root can change work_path or its servers directory (see the README).
 # work_path: /srv/gameap
 
-# Directory for additional tools (added to PATH). Defaults to {work_path}/tools.
-# tools_path: /srv/gameap/tools
+# Directory for additional tools (appended to PATH). Defaults to
+# {state_path}/tools for a daemon running as root on Linux or macOS, and to
+# {work_path}/tools otherwise. Such a daemon does not use a tools_path inside
+# work_path or one that a user other than root can change either: it uses
+# {state_path}/tools instead and logs a warning on every start. Leave it unset,
+# or set it to a directory outside work_path that only root can change.
+# tools_path: /opt/gameap/tools
+
+# Directory for the daemon's own files, which only root may change.
+# Defaults: /var/lib/gameap-daemon (Linux),
+# /Library/Application Support/gameap-daemon (macOS),
+# %ProgramData%\gameap-daemon (Windows, not used yet).
+# A daemon that does not run as root and uses systemd in the system scope must
+# set it to a directory it can write to.
+# state_path: /var/lib/gameap-daemon
 
 # Directory that contains steamcmd (steamcmd.sh / steamcmd.exe), used for
 # game installations. The enroll command writes it automatically.
@@ -175,13 +190,20 @@ log_level: debug
 # ------------------------------------------------------------------
 # Process manager
 # Choose one backend. Available values:
-#   Linux/macOS: tmux (default), systemd, simple, docker, podman
-#   Windows:     winsw (default), shawl, simple, docker
+#   Linux:   systemd, tmux, simple, docker, podman
+#   macOS:   tmux, simple, docker, podman
+#   Windows: shawl, winsw, simple, docker
+# When `name` is not set, the daemon picks:
+#   Linux:   systemd where it is the init system and systemctl is found,
+#            unless the daemon runs in a container; otherwise tmux where
+#            it is installed; otherwise simple
+#   macOS:   tmux
+#   Windows: shawl
 # The `config` block provides defaults that are overridden by
 # server.Vars / GameMod.Metadata / Game.Metadata (in that order).
 # ------------------------------------------------------------------
 
-# --- tmux (Linux/macOS, default) ----------------------------------
+# --- tmux (Linux/macOS) --------------------------------------------
 # process_manager:
 #   name: tmux
 
@@ -226,7 +248,20 @@ log_level: debug
 #     # volumes: '["/shared/maps:/server/maps:ro"]'
 #     # installation_image: ghcr.io/parkervcp/installers:alpine
 #     # installation_entrypoint: ash
-#     # installation_user: root
+#     # By default the installation container runs as the game server's
+#     # user. An installation_user set here applies where neither the
+#     # server nor its game or game mod sets docker_installation_user.
+#     # On Linux and macOS, root and a user given by name, which the image
+#     # may give uid 0, are refused unless work_path and every directory
+#     # above the server directory belong to root (or to the daemon's own
+#     # user) and are writable by no one else. The refusal gives the
+#     # command that does it; where work_path is also the home directory
+#     # of the game server user, as gameapctl sets it up, give that user
+#     # another home first, see "Startup warnings" in README.md. On Linux,
+#     # where root of a container is root of the node (Docker or Podman
+#     # that runs as root), a daemon that does not run as root refuses them
+#     # whatever the layout. On Windows neither is refused. See
+#     # "Installation Container" in internal/processmanager/README.md.
 
 # --- podman (Linux/macOS) ------------------------------------------
 # process_manager:

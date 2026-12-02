@@ -14,6 +14,7 @@ import (
 	"github.com/gameap/daemon/internal/app/domain"
 	gameservercommands "github.com/gameap/daemon/internal/app/game_server_commands"
 	"github.com/gameap/daemon/pkg/logger"
+	"github.com/gameap/daemon/pkg/shellquote"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 )
@@ -596,6 +597,10 @@ func (q *taskQueue) Len() int {
 	return len(q.tasks)
 }
 
+// notRunResult is the result of a command that did not start, as the executor
+// reports it.
+const notRunResult = -1
+
 type executeCommand struct {
 	output   io.ReadWriter
 	executor contracts.Executor
@@ -619,10 +624,7 @@ func (e *executeCommand) Execute(
 	command string,
 	options contracts.ExecutorOptions,
 ) error {
-	command = strings.ReplaceAll(command, "{node_work_path}", e.config.WorkPath)
-	command = strings.ReplaceAll(command, "{node_tools_path}", e.config.WorkPath+"/tools")
-
-	result, err := e.executor.ExecWithWriter(ctx, command, e.output, options)
+	result, err := e.run(ctx, command, options)
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -631,6 +633,31 @@ func (e *executeCommand) Execute(
 	e.complete = true
 
 	return err
+}
+
+// run splits command before it puts the node paths in, as
+// domain.BuildCommandArgs does, so a path with a space in it, such as a tools
+// directory in "/Library/Application Support", stays one argument.
+func (e *executeCommand) run(ctx context.Context, command string, options contracts.ExecutorOptions) (int, error) {
+	if command == "" {
+		return notRunResult, components.ErrEmptyCommand
+	}
+
+	args, err := shellquote.Split(command)
+	if err != nil {
+		return notRunResult, errors.WithMessage(err, "failed to split command")
+	}
+
+	replacer := strings.NewReplacer(
+		"{node_work_path}", e.config.WorkPath,
+		"{node_tools_path}", e.config.ToolsDir(),
+	)
+
+	for i, arg := range args {
+		args[i] = replacer.Replace(arg)
+	}
+
+	return e.executor.ExecWithWriterArgs(ctx, args, e.output, options)
 }
 
 func (e *executeCommand) ReadOutput() []byte {

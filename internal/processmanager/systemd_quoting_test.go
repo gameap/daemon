@@ -23,6 +23,11 @@ func TestSystemdQuoteArg(t *testing.T) {
 		{"dollar", "$HOME", "$$HOME"},
 		{"percent", "100%", "100%%"},
 		{"dollar_with_space", "$x y", `"$$x y"`},
+		{"tab", "a\tb", "\"a\tb\""},
+		{"newline", "a\nb", `"a\nb"`},
+		// A lone ";" that is not quoted separates two commands in ExecStart=.
+		{"semicolon", ";", `";"`},
+		{"semicolon_in_word", "a;b", `"a;b"`},
 	}
 
 	for _, tt := range tests {

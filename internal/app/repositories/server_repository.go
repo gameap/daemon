@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/gameap/daemon/internal/app/domain"
+	"github.com/gameap/daemon/internal/app/fsutil"
 )
 
 type ServerRepository struct {
@@ -41,6 +42,22 @@ func (repo *ServerRepository) ServerDirs() []string {
 	})
 
 	return dirs
+}
+
+// ServerTenants returns the directory of every cached server, relative to the
+// work directory, and the user the server runs as. File requests made for the
+// tenants are confined by them, see fsutil.WithServerTenants.
+func (repo *ServerRepository) ServerTenants() []fsutil.ServerDir {
+	var servers []fsutil.ServerDir
+	repo.servers.Range(func(_, value interface{}) bool {
+		if server, ok := value.(*domain.Server); ok {
+			servers = append(servers, fsutil.ServerDir{Dir: server.Dir(), User: server.User()})
+		}
+
+		return true
+	})
+
+	return servers
 }
 
 func (repo *ServerRepository) IDs(_ context.Context) ([]int, error) {

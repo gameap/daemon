@@ -3,6 +3,7 @@ package processmanager
 import (
 	"bufio"
 	"io"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -23,6 +24,12 @@ const (
 	// otherwise abort the scan with bufio.ErrTooLong and lose the rest of the log.
 	shawlLogScannerBufferSize = 64 * 1024
 	shawlLogMaxLineSize       = 1024 * 1024
+
+	// The console of a shawl service is read from the end of its log: the messages of its last
+	// shawlOutputSizeLimit bytes, of which a service that fails to start shows the last
+	// shawlLogTailLines.
+	shawlOutputSizeLimit = 30000
+	shawlLogTailLines    = 40
 )
 
 // newShawlLogScanner reads a shawl log with a buffer large enough for the lines a game server
@@ -32,6 +39,48 @@ func newShawlLogScanner(r io.Reader) *bufio.Scanner {
 	scanner.Buffer(make([]byte, 0, shawlLogScannerBufferSize), shawlLogMaxLineSize)
 
 	return scanner
+}
+
+// writeShawlLogEnd writes the messages of the end of the shawl log f to out, one per line: of
+// its last shawlOutputSizeLimit bytes as they were when the read began, see logEnd. shawl
+// appends what the game server prints to the log as fast as the game server prints it, and the
+// service account it runs as may change the log directory, so a read to the end of the log went
+// on for as long as the game server made the log grow.
+func writeShawlLogEnd(out io.Writer, f *os.File) error {
+	end, err := logEnd(f, shawlOutputSizeLimit)
+	if err != nil {
+		return err
+	}
+
+	scanner := newShawlLogScanner(end)
+
+	if isCut(end) {
+		scanner.Scan()
+	}
+
+	for scanner.Scan() {
+		msg := parseShawlLogLine(scanner.Text())
+		if msg != "" {
+			_, _ = out.Write([]byte(msg + "\n"))
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		return errors.Wrap(err, "failed to read log file")
+	}
+
+	return nil
+}
+
+// shawlLogTail returns the last shawlLogTailLines messages of the shawl log f, oldest first,
+// out of the end of the log writeShawlLogEnd reads.
+func shawlLogTail(f *os.File) ([]string, error) {
+	end, err := logEnd(f, shawlOutputSizeLimit)
+	if err != nil {
+		return nil, err
+	}
+
+	return readShawlLogTail(end, shawlLogTailLines, isCut(end))
 }
 
 // readShawlLogTail returns the last limit parsed messages from r, oldest first.

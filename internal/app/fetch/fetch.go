@@ -3,8 +3,10 @@
 //
 // A source is a direct HTTP or HTTPS link to one file. Nothing else is
 // understood: no other scheme, no instruction from the server about where else
-// to look. What the link serves is written to the writer the caller hands over,
-// and what becomes of it afterwards is the caller's decision alone.
+// to look, no "//" in the path for a directory inside an archive, which the
+// library the daemon used to download with understood and is refused as such.
+// What the link serves is written to the writer the caller hands over, and what
+// becomes of it afterwards is the caller's decision alone.
 //
 // Two parameters of the query are addressed to the daemon and not to the
 // server. They are taken out of the link before it is requested:
@@ -108,6 +110,19 @@ func Parse(rawURL string) (*Source, error) {
 
 	if paramsErr != nil {
 		return nil, paramsErr
+	}
+
+	// The library the daemon used to download with took what follows "//" in
+	// the path for a directory inside the archive, to install alone. Requested
+	// as it is, such a link names another file, or none.
+	if strings.Contains(link.EscapedPath(), "//") {
+		return nil, errors.WithMessagef(
+			ErrUnsupportedSource,
+			"%q has \"//\" in its path, which named a directory inside an archive for the library the daemon "+
+				"used to download with and is not supported any more: link the file itself, "+
+				"and keep in the archive only what is to be installed",
+			display(link),
+		)
 	}
 
 	name := path.Base(link.Path)
